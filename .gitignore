@@ -1,0 +1,7 @@
+/target/
+/dataset*/
+/checkpoints/
+*.ckpt.json
+*.tmp
+.DS_Store
+Thumbs.db
