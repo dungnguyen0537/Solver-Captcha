@@ -35,6 +35,9 @@ Captcha-I2T/
 ├── .cargo/config.toml   # Cờ tối ưu tập lệnh SIMD (+avx2, +fma)
 ├── Cargo.toml           # Cấu hình crate Rust thuần, tối ưu LTO + strip symbol
 ├── models/              # Chứa mô hình .ci2t đã huấn luyện và lượng tử hóa INT8
+├── examples/            # Ảnh mẫu đi kèm sẵn (226md.png, 3b4we.png) để kiểm thử ngay
+├── start-api.ps1        # Script khởi chạy nhanh API Server
+├── test-api.ps1         # Script gọi kiểm thử tự động toàn bộ các Endpoint API
 └── src/
     ├── lib.rs           # Giao diện thư viện Rust (Library API)
     ├── vocab.rs         # Từ vựng, token CTC blank (0), mặt nạ whitelist, khoảng cách Levenshtein
@@ -88,19 +91,22 @@ Hỗ trợ cả thư mục phẳng chứa ảnh `<nhãn>.png` (tự động tác
 
 ### 4.3. Nhận dạng ảnh lẻ, cả thư mục hoặc chuỗi Base64
 ```powershell
-# Giải mã Greedy CTC tốc độ cao
-.\target\release\captcha-i2t.exe predict --model models\captcha_v2_int8.ci2t --input anh_mau.png
+cd C:\Captcha-I2T
+
+# Giải mã Greedy CTC tốc độ cao trên ảnh mẫu đi kèm sẵn
+.\target\release\captcha-i2t.exe predict --model models\captcha_v2_int8.ci2t --input examples\226md.png
 
 # Giải mã Prefix Beam Search + giới hạn tập ký tự hợp lệ + xuất JSON
 .\target\release\captcha-i2t.exe predict `
   --model models\captcha_v2_int8.ci2t `
-  --input anh_mau.png `
+  --input examples\226md.png `
   --beam 5 `
   --whitelist 2345678bcdefgmnpwxy `
   --json
 
 # Nhận dạng trực tiếp từ chuỗi Base64 / Data URI
-.\target\release\captcha-i2t.exe predict --model models\captcha_v2_int8.ci2t --base64 "data:image/png;base64,..."
+$b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("examples\226md.png"))
+.\target\release\captcha-i2t.exe predict --model models\captcha_v2_int8.ci2t --base64 $b64
 ```
 
 ### 4.4. Đánh giá độ chính xác & đo kiểm tài nguyên / tốc độ
@@ -113,7 +119,11 @@ Hỗ trợ cả thư mục phẳng chứa ảnh `<nhãn>.png` (tự động tác
 Máy chủ API viết thuần trên `std::net` (không kéo thêm runtime cồng kềnh), hỗ trợ kết nối bền vững `Keep-Alive`, `CORS`, `Transfer-Encoding: chunked`, `Expect: 100-continue` và hồ luồng cố định tái sử dụng `ScratchArena` (0 cấp phát lại vùng nhớ suy luận trên mỗi request):
 
 ```powershell
-# Chạy mở công khai trên cổng 8080 với 8 worker threads
+# Bước 1 (Terminal 1 - hoặc chạy ngầm): Di chuyển vào thư mục dự án và bật API Server
+cd C:\Captcha-I2T
+.\start-api.ps1
+
+# Hoặc gọi trực tiếp file thực thi:
 .\target\release\captcha-i2t.exe serve `
   --model models\captcha_v2_int8.ci2t `
   --host 0.0.0.0 `
@@ -136,27 +146,33 @@ Máy chủ API viết thuần trên `std::net` (không kéo thêm runtime cồng
 | `POST /v1/ocr` (bí danh `/ocr`, `/predict`) | Nhận dạng 1 ảnh — hỗ trợ cả 4 chuẩn payload: **JSON Base64**, **Multipart file upload**, **Raw binary PNG/JPEG** và **URL-encoded form** |
 | `POST /v1/ocr/batch` (bí danh `/ocr/batch`) | Nhận dạng song song đa nhân một mảng nhiều ảnh Base64 trong 1 request duy nhất |
 
-#### Ví dụ gọi API thực tế
+#### Ví dụ gọi API thực tế (chạy ở Terminal 2 khi Server đang mở cổng 8080)
 
 ```powershell
+cd C:\Captcha-I2T
+
+# Chạy script tự động kiểm thử tất cả định dạng trong 1 lệnh:
+.\test-api.ps1
+
 # 1) Upload file trực tiếp qua multipart/form-data (curl)
-curl.exe -X POST "http://127.0.0.1:8080/v1/ocr" -F "file=@sample.png" -F "beam=5"
+curl.exe -X POST "http://127.0.0.1:8080/v1/ocr" -F "file=@examples/226md.png" -F "beam=5"
 
 # 2) Gửi trực tiếp byte ảnh nhị phân thô (tốc độ cao nhất, không tốn chi phí mã hóa Base64)
 curl.exe -X POST "http://127.0.0.1:8080/v1/ocr?beam=5&whitelist=2345678bcdefgmnpwxy" `
   -H "Content-Type: image/png" `
-  --data-binary "@sample.png"
+  --data-binary "@examples/3b4we.png"
 
 # 3) Gửi JSON Base64 (PowerShell)
-$b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("sample.png"))
+$b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\Captcha-I2T\examples\226md.png"))
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8080/v1/ocr" `
   -ContentType "application/json" `
   -Body (@{ image = $b64; beam = 5 } | ConvertTo-Json)
 
 # 4) Nhận dạng hàng loạt (Batch JSON song song đa nhân)
+$b64_2 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\Captcha-I2T\examples\3b4we.png"))
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8080/v1/ocr/batch" `
   -ContentType "application/json" `
-  -Body (@{ images = @($b64, $b64); beam = 0 } | ConvertTo-Json)
+  -Body (@{ images = @($b64, $b64_2); beam = 5 } | ConvertTo-Json)
 ```
 
 ## 5. Tích hợp trực tiếp làm thư viện Rust

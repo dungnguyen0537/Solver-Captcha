@@ -189,6 +189,31 @@ fn parse_vocab_spec(spec: &str) -> Option<Vocab> {
     }
 }
 
+/// Resolve relative paths cleanly even when the binary is launched from outside the project root
+/// (e.g. from `C:\Users\Admin` instead of `C:\Captcha-I2T`).
+fn resolve_resource_path(p: &Path) -> PathBuf {
+    if p.exists() || p.is_absolute() {
+        return p.to_path_buf();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            // Check next to executable (dist deployment)
+            let beside = exe_dir.join(p);
+            if beside.exists() {
+                return beside;
+            }
+            // Check Cargo workspace root (`target/release/../../`)
+            if let Some(repo_root) = exe_dir.parent().and_then(|d| d.parent()) {
+                let in_repo = repo_root.join(p);
+                if in_repo.exists() {
+                    return in_repo;
+                }
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     if cli.threads > 0 {
@@ -333,6 +358,8 @@ fn run() -> Result<(), String> {
             whitelist,
             json,
         } => {
+            let model = resolve_resource_path(&model);
+            let input = input.map(|p| resolve_resource_path(&p));
             let rec = Recognizer::load(&model)?;
             let mut arena = rec.new_arena();
             let decode = if beam >= 2 {
@@ -424,6 +451,8 @@ fn run() -> Result<(), String> {
             beam,
             whitelist,
         } => {
+            let model = resolve_resource_path(&model);
+            let data_dir = resolve_resource_path(&data_dir);
             let rec = Recognizer::load(&model)?;
             let eval_dir = if data_dir.join("val").is_dir() {
                 data_dir.join("val")
@@ -464,7 +493,8 @@ fn run() -> Result<(), String> {
             beam,
         } => {
             let rec = if let Some(ref p) = model {
-                Recognizer::load(p)?
+                let p = resolve_resource_path(p);
+                Recognizer::load(&p)?
             } else {
                 let arch = ArchPreset::from_name(&preset)?;
                 let m = OcrTrainModel::new(
@@ -564,6 +594,7 @@ fn run() -> Result<(), String> {
             keep_alive_ms,
             api_key,
         } => {
+            let model = resolve_resource_path(&model);
             let rec = Arc::new(Recognizer::load(&model)?);
             let default_workers = std::thread::available_parallelism()
                 .map(|n| n.get())
