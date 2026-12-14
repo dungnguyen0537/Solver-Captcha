@@ -8,4 +8,5 @@ pub mod preprocess;
 pub mod simd;
 pub mod synth;
 pub mod train;
+pub mod vlm;
 pub mod vocab;

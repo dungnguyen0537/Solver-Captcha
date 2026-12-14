@@ -1,10 +1,14 @@
 use crate::infer::{DecodeMode, Prediction, Recognizer, ScratchArena};
-use crate::preprocess::{load_gray_base64, load_gray_bytes, GrayFrame};
+use crate::preprocess::{decode_base64_bytes, load_gray_base64, load_gray_bytes, GrayFrame};
+use crate::vlm::{
+    recognize_with_vlm, save_auto_collected_sample, OcrEngineMode, VlmConfig,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,6 +22,10 @@ pub struct ApiConfig {
     pub max_body_bytes: usize,
     pub keep_alive_timeout_ms: u64,
     pub api_key: Option<String>,
+    pub default_engine: OcrEngineMode,
+    pub vlm: Option<VlmConfig>,
+    pub hybrid_threshold: f32,
+    pub auto_collect_dir: Option<PathBuf>,
 }
 
 impl Default for ApiConfig {
@@ -32,6 +40,10 @@ impl Default for ApiConfig {
             max_body_bytes: 8 * 1024 * 1024, // 8 MB default cap
             keep_alive_timeout_ms: 5_000,
             api_key: None,
+            default_engine: OcrEngineMode::Local,
+            vlm: None,
+            hybrid_threshold: 0.93,
+            auto_collect_dir: None,
         }
     }
 }
@@ -135,6 +147,12 @@ struct SingleOcrJsonReq {
     data: Option<String>,
     beam: Option<usize>,
     whitelist: Option<String>,
+    engine: Option<String>,
+    threshold: Option<f32>,
+    ai_provider: Option<String>,
+    ai_model: Option<String>,
+    ai_key: Option<String>,
+    ai_base_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +167,7 @@ struct SingleOcrResp {
     ok: bool,
     text: String,
     confidence: f32,
+    engine_used: String,
     decode_mode: String,
     latency_us: f64,
 }
@@ -191,6 +210,14 @@ struct ModelInfoResp {
     vocab_size: usize,
     num_classes: usize,
     charset: String,
+    auto_crop: bool,
+    auto_contrast: bool,
+    denoise: bool,
+    default_engine: String,
+    ai_configured: bool,
+    ai_provider: Option<String>,
+    ai_model: Option<String>,
+    hybrid_threshold: f32,
     workers: usize,
     arena_kb_per_worker: f64,
 }
@@ -285,18 +312,24 @@ pub fn start_api_server_background(
 pub fn run_api_server_blocking(rec: Arc<Recognizer>, cfg: ApiConfig) -> Result<(), String> {
     let arena_kb = rec.new_arena().allocated_bytes() as f64 / 1024.0;
     let workers = cfg.workers.max(1);
+    let ai_summary = match &cfg.vlm {
+        Some(v) => format!("{:?}:{} (default_engine={:?}, threshold={:.2})", v.provider, v.model, cfg.default_engine, cfg.hybrid_threshold),
+        None => "not configured (pass --ai-key or set GEMINI_API_KEY / .env)".to_string(),
+    };
     let handle = start_api_server_background(Arc::clone(&rec), cfg)?;
-    println!("=== captcha-i2t HTTP/1.1 REST API Server ===");
+    println!("=== captcha-i2t Hybrid Rust INT8 + Vision AI REST Server ===");
     println!("Listening      : http://{}", handle.local_addr);
     println!("Web Playground : http://{}/", handle.local_addr);
     println!(
-        "Model          : {:?} | params={} | vocab={} chars | input={}x{}",
+        "Local Model    : {:?} | params={} | vocab={} chars | input={}x{} (auto_crop={})",
         rec.quant_mode,
         rec.fused_param_count(),
         rec.vocab.len(),
         rec.preprocess.img_w,
-        rec.preprocess.img_h
+        rec.preprocess.img_h,
+        rec.preprocess.auto_crop
     );
+    println!("Vision AI Tier : {ai_summary}");
     println!(
         "Worker Pool    : {} threads | ScratchArena={:.1} KB/worker (total {:.2} MB, 0 allocs/req)",
         workers,
@@ -448,6 +481,17 @@ fn dispatch_request(
                 vocab_size: rec.vocab.len(),
                 num_classes: rec.vocab.num_classes(),
                 charset,
+                auto_crop: rec.preprocess.auto_crop,
+                auto_contrast: rec.preprocess.auto_contrast,
+                denoise: rec.preprocess.denoise,
+                default_engine: format!("{:?}", cfg.default_engine).to_ascii_lowercase(),
+                ai_configured: cfg.vlm.is_some(),
+                ai_provider: cfg
+                    .vlm
+                    .as_ref()
+                    .map(|v| format!("{:?}", v.provider).to_ascii_lowercase()),
+                ai_model: cfg.vlm.as_ref().map(|v| v.model.clone()),
+                hybrid_threshold: cfg.hybrid_threshold,
                 workers: cfg.workers.max(1),
                 arena_kb_per_worker: arena.allocated_bytes() as f64 / 1024.0,
             };
@@ -515,40 +559,64 @@ fn handle_single_ocr(
 
     let mut beam_opt: Option<usize> = req.query.get("beam").and_then(|v| v.parse().ok());
     let mut whitelist_opt: Option<String> = req.query.get("whitelist").cloned();
+    let mut engine_opt: Option<String> = req.query.get("engine").cloned();
+    let mut thresh_opt: Option<f32> = req.query.get("threshold").and_then(|v| v.parse().ok());
+    let mut ai_provider_opt: Option<String> = req.query.get("ai_provider").cloned();
+    let mut ai_model_opt: Option<String> = req.query.get("ai_model").cloned();
+    let mut ai_key_opt: Option<String> = req.query.get("ai_key").cloned();
+    let mut ai_base_url_opt: Option<String> = req.query.get("ai_base_url").cloned();
+    let mut raw_img_bytes: Option<Vec<u8>> = None;
 
-    let frame_res: Result<GrayFrame, String> = if ctype_lower.starts_with("application/json") {
+    let parse_res: Result<(), String> = if ctype_lower.starts_with("application/json") {
         match serde_json::from_slice::<SingleOcrJsonReq>(&req.body) {
             Ok(jr) => {
-                if jr.beam.is_some() {
-                    beam_opt = jr.beam;
-                }
-                if jr.whitelist.is_some() {
-                    whitelist_opt = jr.whitelist;
-                }
+                if jr.beam.is_some() { beam_opt = jr.beam; }
+                if jr.whitelist.is_some() { whitelist_opt = jr.whitelist; }
+                if jr.engine.is_some() { engine_opt = jr.engine; }
+                if jr.threshold.is_some() { thresh_opt = jr.threshold; }
+                if jr.ai_provider.is_some() { ai_provider_opt = jr.ai_provider; }
+                if jr.ai_model.is_some() { ai_model_opt = jr.ai_model; }
+                if jr.ai_key.is_some() { ai_key_opt = jr.ai_key; }
+                if jr.ai_base_url.is_some() { ai_base_url_opt = jr.ai_base_url; }
                 let b64 = jr
                     .image
                     .or(jr.base64)
                     .or(jr.img)
                     .or(jr.data)
                     .ok_or_else(|| "missing 'image' or 'base64' field in JSON body".to_string());
-                b64.and_then(|s| load_gray_base64(&s))
+                match b64.and_then(|s| decode_base64_bytes(&s)) {
+                    Ok(bytes) => {
+                        raw_img_bytes = Some(bytes);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(format!("invalid JSON payload: {e}")),
         }
     } else if ctype_lower.starts_with("multipart/form-data") {
         match extract_multipart_boundary(ctype) {
             Some(boundary) => match parse_multipart_ocr(&req.body, &boundary) {
-                Ok((img_bytes, b64_opt, form_beam, form_wl)) => {
-                    if form_beam.is_some() {
-                        beam_opt = form_beam;
-                    }
-                    if form_wl.is_some() {
-                        whitelist_opt = form_wl;
-                    }
-                    if let Some(bytes) = img_bytes {
-                        load_gray_bytes(&bytes)
-                    } else if let Some(b64) = b64_opt {
-                        load_gray_base64(&b64)
+                Ok(mp) => {
+                    if mp.beam.is_some() { beam_opt = mp.beam; }
+                    if mp.whitelist.is_some() { whitelist_opt = mp.whitelist; }
+                    if mp.engine.is_some() { engine_opt = mp.engine; }
+                    if mp.threshold.is_some() { thresh_opt = mp.threshold; }
+                    if mp.ai_provider.is_some() { ai_provider_opt = mp.ai_provider; }
+                    if mp.ai_model.is_some() { ai_model_opt = mp.ai_model; }
+                    if mp.ai_key.is_some() { ai_key_opt = mp.ai_key; }
+                    if mp.ai_base_url.is_some() { ai_base_url_opt = mp.ai_base_url; }
+                    if let Some(bytes) = mp.img_bytes {
+                        raw_img_bytes = Some(bytes);
+                        Ok(())
+                    } else if let Some(b64) = mp.b64_str {
+                        match decode_base64_bytes(&b64) {
+                            Ok(bytes) => {
+                                raw_img_bytes = Some(bytes);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
                     } else {
                         Err("multipart form missing image file or 'base64' field".to_string())
                     }
@@ -565,45 +633,194 @@ fn handle_single_ocr(
         if let Some(w) = form.get("whitelist") {
             whitelist_opt = Some(w.clone());
         }
+        if let Some(eng) = form.get("engine") {
+            engine_opt = Some(eng.clone());
+        }
         if let Some(b64) = form
             .get("image")
             .or_else(|| form.get("base64"))
             .or_else(|| form.get("img"))
         {
-            load_gray_base64(b64)
+            match decode_base64_bytes(b64) {
+                Ok(bytes) => {
+                    raw_img_bytes = Some(bytes);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
         } else {
             Err("form body missing 'image' or 'base64' parameter".to_string())
         }
     } else if !req.body.is_empty() {
-        // Raw image/png, image/jpeg, application/octet-stream, or raw base64 fallback
         if req.body.starts_with(b"\x89PNG") || req.body.starts_with(b"\xFF\xD8\xFF") {
-            load_gray_bytes(&req.body)
+            raw_img_bytes = Some(req.body.clone());
+            Ok(())
         } else if req.body.starts_with(b"{") {
-            serde_json::from_slice::<SingleOcrJsonReq>(&req.body)
-                .map_err(|e| format!("invalid JSON: {e}"))
-                .and_then(|jr| {
-                    if jr.beam.is_some() {
-                        beam_opt = jr.beam;
-                    }
-                    if jr.whitelist.is_some() {
-                        whitelist_opt = jr.whitelist;
-                    }
+            match serde_json::from_slice::<SingleOcrJsonReq>(&req.body) {
+                Ok(jr) => {
+                    if jr.beam.is_some() { beam_opt = jr.beam; }
+                    if jr.whitelist.is_some() { whitelist_opt = jr.whitelist; }
+                    if jr.engine.is_some() { engine_opt = jr.engine; }
+                    if jr.threshold.is_some() { thresh_opt = jr.threshold; }
+                    if jr.ai_provider.is_some() { ai_provider_opt = jr.ai_provider; }
+                    if jr.ai_model.is_some() { ai_model_opt = jr.ai_model; }
+                    if jr.ai_key.is_some() { ai_key_opt = jr.ai_key; }
+                    if jr.ai_base_url.is_some() { ai_base_url_opt = jr.ai_base_url; }
                     jr.image
                         .or(jr.base64)
                         .or(jr.img)
                         .or(jr.data)
                         .ok_or_else(|| "missing 'image' field".to_string())
-                        .and_then(|s| load_gray_base64(&s))
-                })
+                        .and_then(|s| decode_base64_bytes(&s))
+                        .map(|b| raw_img_bytes = Some(b))
+                }
+                Err(e) => Err(format!("invalid JSON: {e}")),
+            }
         } else {
-            load_gray_bytes(&req.body)
-                .or_else(|_| load_gray_base64(&String::from_utf8_lossy(&req.body)))
+            if load_gray_bytes(&req.body).is_ok() {
+                raw_img_bytes = Some(req.body.clone());
+                Ok(())
+            } else {
+                decode_base64_bytes(&String::from_utf8_lossy(&req.body))
+                    .map(|b| raw_img_bytes = Some(b))
+            }
         }
     } else {
         Err("empty request body".to_string())
     };
 
-    let frame = match frame_res {
+    if let Err(msg) = parse_res {
+        metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+        let body = serde_json::to_vec(&ErrorResp {
+            ok: false,
+            error: &msg,
+        })
+        .unwrap_or_default();
+        return write_http_response(
+            stream,
+            "400 Bad Request",
+            "application/json",
+            &body,
+            keep_alive,
+        );
+    }
+
+    let img_bytes = raw_img_bytes.unwrap();
+    let req_vlm = if ai_provider_opt.as_deref().filter(|s| !s.is_empty()).is_some()
+        || ai_key_opt.as_deref().filter(|s| !s.is_empty()).is_some()
+        || ai_base_url_opt.as_deref().filter(|s| !s.is_empty()).is_some()
+    {
+        VlmConfig::from_env_or_args(
+            ai_provider_opt.as_deref(),
+            ai_model_opt.as_deref(),
+            ai_key_opt.as_deref(),
+            ai_base_url_opt.as_deref(),
+        )
+        .or_else(|| cfg.vlm.clone())
+    } else {
+        cfg.vlm.clone()
+    };
+
+    let engine_mode = match engine_opt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(OcrEngineMode::from_str_loose)
+    {
+        Some(Ok(m)) => m,
+        Some(Err(msg)) => {
+            metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            let body = serde_json::to_vec(&ErrorResp {
+                ok: false,
+                error: &msg,
+            })
+            .unwrap_or_default();
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                &body,
+                keep_alive,
+            );
+        }
+        None => {
+            if req_vlm.is_some() && cfg.default_engine == OcrEngineMode::Local {
+                OcrEngineMode::Hybrid
+            } else {
+                cfg.default_engine
+            }
+        }
+    };
+
+    let beam = beam_opt.unwrap_or(cfg.default_beam);
+    let (decode, mode_label) = if beam >= 2 {
+        (
+            DecodeMode::BeamSearch { beam_width: beam },
+            format!("beam:{beam}"),
+        )
+    } else {
+        (DecodeMode::Greedy, "greedy".to_string())
+    };
+    let wl_clean = whitelist_opt.as_deref().filter(|s| !s.trim().is_empty());
+
+    // Direct Zero-Shot Vision AI mode
+    if engine_mode == OcrEngineMode::Ai {
+        let Some(ref vlm_cfg) = req_vlm else {
+            metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            let body = serde_json::to_vec(&ErrorResp {
+                ok: false,
+                error: "AI mode requested, but no AI provider/key configured (pass ai_provider/ai_key or set GEMINI_API_KEY / OPENAI_API_KEY / OLLAMA_MODEL)",
+            })
+            .unwrap_or_default();
+            return write_http_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                &body,
+                keep_alive,
+            );
+        };
+        match recognize_with_vlm(&img_bytes, vlm_cfg, wl_clean) {
+            Ok(text) => {
+                if let Some(ref dir) = cfg.auto_collect_dir {
+                    save_auto_collected_sample(dir, &text, &img_bytes);
+                }
+                let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+                metrics.images_total.fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .infer_us_total
+                    .fetch_add(elapsed_us as u64, Ordering::Relaxed);
+                let resp = SingleOcrResp {
+                    ok: true,
+                    text,
+                    confidence: 0.99,
+                    engine_used: format!("ai:{:?}:{}", vlm_cfg.provider, vlm_cfg.model)
+                        .to_ascii_lowercase(),
+                    decode_mode: "vlm-zero-shot".to_string(),
+                    latency_us: elapsed_us,
+                };
+                let body = serde_json::to_vec(&resp).unwrap_or_default();
+                return write_http_response(stream, "200 OK", "application/json", &body, keep_alive);
+            }
+            Err(msg) => {
+                metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                let body = serde_json::to_vec(&ErrorResp {
+                    ok: false,
+                    error: &msg,
+                })
+                .unwrap_or_default();
+                return write_http_response(
+                    stream,
+                    "502 Bad Gateway",
+                    "application/json",
+                    &body,
+                    keep_alive,
+                );
+            }
+        }
+    }
+
+    // Decode grayscale frame for Tier-1 Local INT8 engine
+    let frame = match load_gray_bytes(&img_bytes) {
         Ok(f) => f,
         Err(msg) => {
             metrics.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -622,22 +839,39 @@ fn handle_single_ocr(
         }
     };
 
-    let beam = beam_opt.unwrap_or(cfg.default_beam);
-    let (decode, mode_label) = if beam >= 2 {
-        (
-            DecodeMode::BeamSearch { beam_width: beam },
-            format!("beam:{beam}"),
-        )
-    } else {
-        (DecodeMode::Greedy, "greedy".to_string())
-    };
+    let mask = wl_clean.map(|w| rec.vocab.build_whitelist_mask(w));
+    let mut pred: Prediction = rec.predict_frame(&frame, arena, decode, mask.as_deref());
+    let mut engine_used = format!("local:{:?}", rec.quant_mode).to_ascii_lowercase();
 
-    let mask = whitelist_opt
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|w| rec.vocab.build_whitelist_mask(w));
+    // Smart Hybrid Cascade Escalation to Tier-2 Vision AI
+    if engine_mode == OcrEngineMode::Hybrid {
+        let thresh = thresh_opt.unwrap_or(cfg.hybrid_threshold);
+        let wl_has_oov = wl_clean
+            .map(|w| w.chars().any(|ch| rec.vocab.char_to_idx(ch).is_none()))
+            .unwrap_or(false);
+        let needs_escalation =
+            pred.text.chars().count() < 3 || pred.confidence < thresh || wl_has_oov;
 
-    let pred: Prediction = rec.predict_frame(&frame, arena, decode, mask.as_deref());
+        if needs_escalation {
+            if let Some(ref vlm_cfg) = req_vlm {
+                if let Ok(ai_text) = recognize_with_vlm(&img_bytes, vlm_cfg, wl_clean) {
+                    if !ai_text.is_empty() {
+                        if let Some(ref dir) = cfg.auto_collect_dir {
+                            save_auto_collected_sample(dir, &ai_text, &img_bytes);
+                        }
+                        pred = Prediction {
+                            text: ai_text,
+                            confidence: 0.99,
+                        };
+                        engine_used =
+                            format!("hybrid->ai:{:?}:{}", vlm_cfg.provider, vlm_cfg.model)
+                                .to_ascii_lowercase();
+                    }
+                }
+            }
+        }
+    }
+
     let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
 
     metrics.images_total.fetch_add(1, Ordering::Relaxed);
@@ -649,6 +883,7 @@ fn handle_single_ocr(
         ok: true,
         text: pred.text,
         confidence: pred.confidence,
+        engine_used,
         decode_mode: mode_label,
         latency_us: elapsed_us,
     };
@@ -1089,11 +1324,22 @@ fn extract_multipart_boundary(content_type: &str) -> Option<String> {
     None
 }
 
-/// Pure-Rust RFC 2046 `multipart/form-data` extractor for `(file_bytes, base64_str, beam, whitelist)`.
-pub fn parse_multipart_ocr(
-    body: &[u8],
-    boundary: &str,
-) -> Result<(Option<Vec<u8>>, Option<String>, Option<usize>, Option<String>), String> {
+#[derive(Default)]
+pub struct MultipartOcrFields {
+    pub img_bytes: Option<Vec<u8>>,
+    pub b64_str: Option<String>,
+    pub beam: Option<usize>,
+    pub whitelist: Option<String>,
+    pub engine: Option<String>,
+    pub threshold: Option<f32>,
+    pub ai_provider: Option<String>,
+    pub ai_model: Option<String>,
+    pub ai_key: Option<String>,
+    pub ai_base_url: Option<String>,
+}
+
+/// Pure-Rust RFC 2046 `multipart/form-data` extractor including Hybrid Vision AI options.
+pub fn parse_multipart_ocr(body: &[u8], boundary: &str) -> Result<MultipartOcrFields, String> {
     let delim = format!("--{boundary}");
     let delim_bytes = delim.as_bytes();
 
@@ -1108,10 +1354,7 @@ pub fn parse_multipart_ocr(
         return Err("malformed multipart body: missing boundary delimiters".to_string());
     }
 
-    let mut img_bytes: Option<Vec<u8>> = None;
-    let mut b64_str: Option<String> = None;
-    let mut beam: Option<usize> = None;
-    let mut whitelist: Option<String> = None;
+    let mut out = MultipartOcrFields::default();
 
     for win in positions.windows(2) {
         let start = win[0] + delim_bytes.len();
@@ -1160,23 +1403,31 @@ pub fn parse_multipart_ocr(
             }
         }
 
+        let text_val = || String::from_utf8_lossy(content).trim().to_string();
         if has_filename
             || is_image_ct
             || matches!(field_name.as_str(), "file" | "image" | "img")
         {
             if !content.is_empty() {
-                img_bytes = Some(content.to_vec());
+                out.img_bytes = Some(content.to_vec());
             }
-        } else if field_name == "base64" {
-            b64_str = Some(String::from_utf8_lossy(content).trim().to_string());
-        } else if field_name == "beam" {
-            beam = String::from_utf8_lossy(content).trim().parse().ok();
-        } else if field_name == "whitelist" {
-            whitelist = Some(String::from_utf8_lossy(content).trim().to_string());
+        } else {
+            match field_name.as_str() {
+                "base64" => out.b64_str = Some(text_val()),
+                "beam" => out.beam = text_val().parse().ok(),
+                "whitelist" => out.whitelist = Some(text_val()),
+                "engine" => out.engine = Some(text_val()),
+                "threshold" => out.threshold = text_val().parse().ok(),
+                "ai_provider" => out.ai_provider = Some(text_val()),
+                "ai_model" => out.ai_model = Some(text_val()),
+                "ai_key" => out.ai_key = Some(text_val()),
+                "ai_base_url" => out.ai_base_url = Some(text_val()),
+                _ => {}
+            }
         }
     }
 
-    Ok((img_bytes, b64_str, beam, whitelist))
+    Ok(out)
 }
 
 const PLAYGROUND_HTML: &str = r#"<!DOCTYPE html>
@@ -1184,61 +1435,149 @@ const PLAYGROUND_HTML: &str = r#"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Captcha-I2T Rust OCR API</title>
+<title>Captcha-I2T — Hybrid Rust + Vision AI OCR</title>
 <style>
-  body{font-family:system-ui,-apple-system,sans-serif;background:#0d1117;color:#e6edf3;max-width:720px;margin:36px auto;padding:0 18px}
+  body{font-family:system-ui,-apple-system,sans-serif;background:#0d1117;color:#e6edf3;max-width:780px;margin:28px auto;padding:0 18px}
   h1{font-size:1.35rem;margin-bottom:4px}
-  .sub{color:#8b949e;font-size:.9rem;margin-bottom:20px}
-  .card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:18px;margin-bottom:16px}
-  label{display:block;font-size:.85rem;color:#8b949e;margin-bottom:6px}
-  input[type=file],input[type=text],input[type=number]{width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:8px 10px;margin-bottom:12px}
-  .row{display:flex;gap:12px}
-  .row>div{flex:1}
-  button{background:#238636;color:#fff;border:none;border-radius:6px;padding:9px 18px;font-weight:600;cursor:pointer}
-  button:hover{background:#2ea043}
+  .sub{color:#8b949e;font-size:.88rem;margin-bottom:12px}
+  .badge{display:inline-block;background:#1f2937;border:1px solid #30363d;border-radius:6px;padding:6px 10px;font-size:.8rem;color:#9ca3af;margin-bottom:14px;word-break:break-all}
+  .badge b{color:#58a6ff}
+  .card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:16px 18px;margin-bottom:14px}
+  label{display:block;font-size:.83rem;color:#8b949e;margin-bottom:5px}
+  input[type=file],input[type=text],input[type=password],input[type=number],select{width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:8px 10px;margin-bottom:10px}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+  .chip{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:99px;padding:4px 10px;font-size:.78rem;cursor:pointer}
+  .chip:hover{border-color:#58a6ff;color:#fff}
+  .row{display:flex;gap:10px;flex-wrap:wrap}
+  .row>div{flex:1;min-width:160px}
+  details{margin-bottom:10px;border:1px solid #30363d;border-radius:8px;padding:8px 12px;background:#0d1117}
+  summary{cursor:pointer;font-size:.85rem;color:#58a6ff;font-weight:600}
+  button.primary{background:#238636;color:#fff;border:none;border-radius:6px;padding:9px 18px;font-weight:600;cursor:pointer}
+  button.primary:hover{background:#2ea043}
   pre{background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:12px;overflow-x:auto;font-size:.86rem;margin:0}
-  #preview{max-height:72px;border-radius:4px;background:#fff;padding:4px;display:none;margin-bottom:12px}
+  #preview{max-height:76px;border-radius:4px;background:#fff;padding:4px;display:none;margin-bottom:12px}
 </style>
 </head>
 <body>
-  <h1>Captcha-I2T — Pure-Rust OCR API</h1>
-  <div class="sub">RepConv + SVTR-Lite + INT8 AVX2 | 0-Allocation ScratchArena</div>
-  <div class="card">
-    <label>Ảnh kiểm thử (PNG / JPEG — kéo thả hoặc chọn file)</label>
+  <h1>Captcha-I2T — Hybrid Rust INT8 + Vision AI OCR</h1>
+  <div class="sub">Tier 1: Local RepSVTR-INT8 (~1.4 ms) &rarr; Tier 2: Zero-Shot Vision AI (Gemini / OpenAI / Ollama)</div>
+  <div class="badge" id="minfo">Đang tải thông tin mô hình...</div>
+  <div class="card" id="dropzone">
+    <label>Ảnh kiểm thử (PNG / JPEG — Chọn tệp, kéo thả hoặc nhấn Ctrl+V dán ảnh)</label>
     <input type="file" id="file" accept="image/*">
     <img id="preview" alt="preview">
     <div class="row">
       <div>
-        <label>Beam Width (0 = Greedy, &ge;2 = Prefix Beam)</label>
+        <label>Chế độ Engine</label>
+        <select id="engine">
+          <option value="hybrid">Hybrid (Local 1.4ms &rarr; AI nếu khó)</option>
+          <option value="local">Chỉ Local Rust INT8 (Offline ~1.4ms)</option>
+          <option value="ai">Chỉ Vision AI (Zero-Shot, không cần train)</option>
+        </select>
+      </div>
+      <div>
+        <label>Beam Width (Local CTC)</label>
         <input type="number" id="beam" value="5" min="0" max="20">
       </div>
       <div>
-        <label>Whitelist ký tự (tùy chọn)</label>
-        <input type="text" id="wl" placeholder="VD: 0123456789abcdef">
+        <label>Ngưỡng Hybrid (&lt; ngưỡng sẽ gọi AI)</label>
+        <input type="number" id="thresh" value="0.93" step="0.02" min="0" max="1">
       </div>
     </div>
-    <button id="btn">Nhận dạng ngay (POST /v1/ocr)</button>
+    <label>Whitelist ký tự (tùy chọn)</label>
+    <input type="text" id="wl" placeholder="Để trống = nhận toàn bộ chữ + số">
+    <div class="chips">
+      <span class="chip" onclick="setWl('')">Tất cả (Mặc định)</span>
+      <span class="chip" onclick="setWl('0123456789')">Chỉ số (0-9)</span>
+      <span class="chip" onclick="setWl('0123456789abcdef')">Hex (0-9a-f)</span>
+      <span class="chip" onclick="setWl('abcdefghijklmnopqrstuvwxyz')">Chỉ chữ thường (a-z)</span>
+    </div>
+    <details id="aidet">
+      <summary>Cấu hình Vision AI (Gemini / OpenAI / OpenRouter / Groq / Local Ollama — lưu trên trình duyệt)</summary>
+      <div class="row" style="margin-top:10px">
+        <div>
+          <label>AI Provider</label>
+          <select id="ai_provider">
+            <option value="gemini">Google Gemini Vision</option>
+            <option value="openai">OpenAI / OpenRouter / Groq / vLLM</option>
+            <option value="ollama">Local Ollama (Offline miễn phí)</option>
+          </select>
+        </div>
+        <div>
+          <label>AI Model</label>
+          <input type="text" id="ai_model" placeholder="gemini-3.5-flash-lite / gpt-4o-mini / qwen2.5vl:3b">
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label>API Key (lưu tại localStorage trình duyệt; để trống nếu Server đã nạp sẵn hoặc dùng Ollama)</label>
+          <input type="password" id="ai_key" placeholder="AIza... hoặc sk-...">
+        </div>
+        <div>
+          <label>Custom Base URL (tùy chọn: OpenRouter / Groq / Ollama)</label>
+          <input type="text" id="ai_base_url" placeholder="https://openrouter.ai/api/v1">
+        </div>
+      </div>
+    </details>
+    <button class="primary" id="btn">Nhận dạng ngay (POST /v1/ocr)</button>
   </div>
   <div class="card">
     <label>Kết quả JSON</label>
     <pre id="out">Chưa gửi yêu cầu.</pre>
   </div>
 <script>
+let activeBlob = null;
 const fileEl = document.getElementById('file');
 const prevEl = document.getElementById('preview');
-fileEl.onchange = () => {
-  const f = fileEl.files[0];
-  if (f) { prevEl.src = URL.createObjectURL(f); prevEl.style.display = 'block'; }
-};
+const wlEl = document.getElementById('wl');
+const fields = ['ai_provider','ai_model','ai_key','ai_base_url'];
+fields.forEach(id => {
+  const el = document.getElementById(id);
+  const saved = localStorage.getItem('ci2t_' + id);
+  if (saved) el.value = saved;
+  el.onchange = () => localStorage.setItem('ci2t_' + id, el.value.trim());
+});
+function setWl(v){ wlEl.value = v; }
+function setFile(f){
+  if(!f) return;
+  activeBlob = f;
+  prevEl.src = URL.createObjectURL(f);
+  prevEl.style.display = 'block';
+}
+fileEl.onchange = () => setFile(fileEl.files[0]);
+window.addEventListener('paste', e => {
+  for (const item of (e.clipboardData?.items || [])) {
+    if (item.type.startsWith('image/')) { setFile(item.getAsFile()); break; }
+  }
+});
+const dz = document.getElementById('dropzone');
+dz.ondragover = e => e.preventDefault();
+dz.ondrop = e => { e.preventDefault(); if (e.dataTransfer.files[0]) setFile(e.dataTransfer.files[0]); };
+
+fetch('/v1/info').then(r=>r.json()).then(j=>{
+  if(j.ok){
+    const aiTag = j.ai_configured ? `AI=<b>${j.ai_provider}:${j.ai_model}</b>` : `AI=<b>cấu hình tại UI/env</b>`;
+    document.getElementById('minfo').innerHTML =
+      `Local: <b>${j.quant_mode}</b> (${j.fused_params.toLocaleString()} params, auto_crop=<b>${j.auto_crop}</b>) | ${aiTag} | Local Vocab (<b>${j.vocab_size}</b>): <code>${j.charset}</code>`;
+  }
+}).catch(()=>{});
+
 document.getElementById('btn').onclick = async () => {
-  const f = fileEl.files[0];
+  const f = activeBlob || fileEl.files[0];
   const out = document.getElementById('out');
-  if (!f) { out.textContent = 'Vui lòng chọn 1 file ảnh.'; return; }
+  if (!f) { out.textContent = 'Vui lòng chọn hoặc dán 1 file ảnh.'; return; }
+  out.textContent = 'Đang xử lý...';
   const fd = new FormData();
-  fd.append('file', f);
+  fd.append('file', f, f.name || 'paste.png');
+  fd.append('engine', document.getElementById('engine').value);
   fd.append('beam', document.getElementById('beam').value || '0');
-  const wl = document.getElementById('wl').value.trim();
+  fd.append('threshold', document.getElementById('thresh').value || '0.90');
+  const wl = wlEl.value.trim();
   if (wl) fd.append('whitelist', wl);
+  fields.forEach(id => {
+    const v = document.getElementById(id).value.trim();
+    if (v) fd.append(id, v);
+  });
   const t0 = performance.now();
   const r = await fetch('/v1/ocr', { method: 'POST', body: fd });
   const j = await r.json();
@@ -1319,6 +1658,7 @@ mod tests {
             max_body_bytes: 2 * 1024 * 1024,
             keep_alive_timeout_ms: 1000,
             api_key: Some("secret123".to_string()),
+            ..ApiConfig::default()
         };
 
         let server = start_api_server_background(rec, cfg).unwrap();

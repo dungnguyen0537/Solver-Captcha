@@ -2,9 +2,12 @@ use captcha_i2t::api::{run_api_server_blocking, ApiConfig};
 use captcha_i2t::data::{load_dataset, load_samples_from_list, scan_image_files};
 use captcha_i2t::infer::{DecodeMode, QuantMode, Recognizer};
 use captcha_i2t::model::{ArchPreset, OcrTrainModel};
-use captcha_i2t::preprocess::{load_gray_file, PreprocessConfig};
+use captcha_i2t::preprocess::{decode_base64_bytes, load_gray_file, PreprocessConfig};
 use captcha_i2t::synth::{generate_synthetic_dataset, render_synthetic_captcha, SynthConfig};
 use captcha_i2t::train::{evaluate_recognizer, export_checkpoint_to_ci2t, train_model, TrainConfig};
+use captcha_i2t::vlm::{
+    load_dotenv_near_exe, recognize_with_vlm, OcrEngineMode, VlmConfig,
+};
 use captcha_i2t::vocab::Vocab;
 use clap::{Parser, Subcommand};
 use rand::SeedableRng;
@@ -59,7 +62,13 @@ enum Commands {
     Train {
         #[arg(long)]
         data_dir: PathBuf,
-        #[arg(long, default_value = "models/best_int8.ci2t")]
+        /// Optional extra real/domain dataset directory merged into training
+        #[arg(long)]
+        extra_dir: Option<PathBuf>,
+        /// Oversampling multiplier for `--extra-dir` training samples
+        #[arg(long, default_value_t = 1)]
+        extra_repeat: usize,
+        #[arg(long, default_value = "models/universal_int8.ci2t")]
         out: PathBuf,
         #[arg(long)]
         save_ckpt: Option<PathBuf>,
@@ -97,6 +106,10 @@ enum Commands {
         denoise: bool,
         #[arg(long)]
         auto_contrast: bool,
+        #[arg(long)]
+        no_auto_crop: bool,
+        #[arg(long)]
+        invert_dark_bg: bool,
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
@@ -111,20 +124,33 @@ enum Commands {
         fp32: bool,
     },
 
-    /// Run zero-allocation OCR inference on an image file, folder, or `--base64` payload
+    /// Run zero-allocation OCR inference (or Hybrid / Vision AI) on an image file, folder, or `--base64` payload
     Predict {
-        #[arg(long)]
+        #[arg(long, default_value = "models/universal_int8.ci2t")]
         model: PathBuf,
         #[arg(long)]
         input: Option<PathBuf>,
         #[arg(long)]
         base64: Option<String>,
+        /// Engine mode: `local`, `hybrid` (default if AI configured), or `ai`
+        #[arg(long, default_value = "auto")]
+        engine: String,
         /// Beam width (0 or 1 = fast Greedy decoding; >= 2 = Prefix LogSumExp Beam Search)
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 5)]
         beam: usize,
-        /// Optional character whitelist filter (masks out disallowed characters before CTC decode)
+        /// Optional character whitelist filter
         #[arg(long)]
         whitelist: Option<String>,
+        #[arg(long, default_value_t = 0.93)]
+        hybrid_threshold: f32,
+        #[arg(long)]
+        ai_provider: Option<String>,
+        #[arg(long)]
+        ai_model: Option<String>,
+        #[arg(long)]
+        ai_key: Option<String>,
+        #[arg(long)]
+        ai_base_url: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -153,9 +179,9 @@ enum Commands {
         beam: usize,
     },
 
-    /// Launch high-throughput zero-allocation HTTP/1.1 Keep-Alive REST API server + Web Playground
+    /// Launch high-throughput zero-allocation HTTP/1.1 Keep-Alive REST API server + Hybrid Vision AI
     Serve {
-        #[arg(long, default_value = "models/captcha_v2_int8.ci2t")]
+        #[arg(long, default_value = "models/universal_int8.ci2t")]
         model: PathBuf,
         #[arg(long, default_value = "0.0.0.0")]
         host: String,
@@ -165,8 +191,24 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         workers: usize,
         /// Default beam width when omitted by client (0 = Greedy, >= 2 = Prefix Beam Search)
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 5)]
         beam: usize,
+        /// Default engine (`auto` = `hybrid` when AI key/env is present, else `local`)
+        #[arg(long, default_value = "auto")]
+        engine: String,
+        #[arg(long, default_value_t = 0.93)]
+        hybrid_threshold: f32,
+        #[arg(long)]
+        ai_provider: Option<String>,
+        #[arg(long)]
+        ai_model: Option<String>,
+        #[arg(long)]
+        ai_key: Option<String>,
+        #[arg(long)]
+        ai_base_url: Option<String>,
+        /// Optional directory to auto-save AI-solved hard samples (`<label>.<ts>.png`) for zero-effort distillation
+        #[arg(long)]
+        auto_collect: Option<PathBuf>,
         /// Maximum allowed HTTP request body size in megabytes
         #[arg(long, default_value_t = 8)]
         max_body_mb: usize,
@@ -215,6 +257,7 @@ fn resolve_resource_path(p: &Path) -> PathBuf {
 }
 
 fn run() -> Result<(), String> {
+    load_dotenv_near_exe();
     let cli = Cli::parse();
     if cli.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new()
@@ -266,6 +309,8 @@ fn run() -> Result<(), String> {
 
         Commands::Train {
             data_dir,
+            extra_dir,
+            extra_repeat,
             out,
             save_ckpt,
             resume,
@@ -284,11 +329,30 @@ fn run() -> Result<(), String> {
             fp32,
             denoise,
             auto_contrast,
+            no_auto_crop,
+            invert_dark_bg,
             seed,
         } => {
             let vocab_override = parse_vocab_spec(&charset);
-            let (vocab, train_samples, val_samples) =
+            let (vocab, mut train_samples, mut val_samples) =
                 load_dataset(&data_dir, vocab_override, val_ratio, seed)?;
+
+            if let Some(ref ext_p) = extra_dir {
+                let (_, ext_train, ext_val) =
+                    load_dataset(ext_p, Some(vocab.clone()), val_ratio, seed.wrapping_add(99))?;
+                let rep = extra_repeat.max(1);
+                println!(
+                    "[train] Merging extra_dir={} ({} train x{} + {} val)",
+                    ext_p.display(),
+                    ext_train.len(),
+                    rep,
+                    ext_val.len()
+                );
+                for _ in 0..rep {
+                    train_samples.extend(ext_train.iter().cloned());
+                }
+                val_samples.extend(ext_val);
+            }
 
             let max_obs_len = train_samples
                 .iter()
@@ -308,7 +372,8 @@ fn run() -> Result<(), String> {
                     img_w,
                     denoise,
                     auto_contrast,
-                    invert_dark_bg: false,
+                    invert_dark_bg,
+                    auto_crop: !no_auto_crop,
                 };
                 OcrTrainModel::new(arch, pre, vocab, eff_gtc_len, seed)
             };
@@ -354,91 +419,130 @@ fn run() -> Result<(), String> {
             model,
             input,
             base64,
+            engine,
             beam,
             whitelist,
+            hybrid_threshold,
+            ai_provider,
+            ai_model,
+            ai_key,
+            ai_base_url,
             json,
         } => {
-            let model = resolve_resource_path(&model);
+            let vlm_cfg = VlmConfig::from_env_or_args(
+                ai_provider.as_deref(),
+                ai_model.as_deref(),
+                ai_key.as_deref(),
+                ai_base_url.as_deref(),
+            );
+            let mode = if engine.eq_ignore_ascii_case("auto") {
+                if vlm_cfg.is_some() {
+                    OcrEngineMode::Hybrid
+                } else {
+                    OcrEngineMode::Local
+                }
+            } else {
+                OcrEngineMode::from_str_loose(&engine)?
+            };
+
+            let mut resolved_model = resolve_resource_path(&model);
+            if !resolved_model.exists() && model == Path::new("models/universal_int8.ci2t") {
+                let fb = resolve_resource_path(Path::new("models/captcha_v2_int8.ci2t"));
+                if fb.exists() {
+                    resolved_model = fb;
+                }
+            }
             let input = input.map(|p| resolve_resource_path(&p));
-            let rec = Recognizer::load(&model)?;
-            let mut arena = rec.new_arena();
+
+            // Allow pure `--engine ai` even without a local `.ci2t` file!
+            let rec_opt = if mode == OcrEngineMode::Ai && !resolved_model.exists() {
+                None
+            } else {
+                Some(Recognizer::load(&resolved_model)?)
+            };
+            let mut arena_opt = rec_opt.as_ref().map(|r| r.new_arena());
             let decode = if beam >= 2 {
                 DecodeMode::BeamSearch { beam_width: beam }
             } else {
                 DecodeMode::Greedy
             };
-            let mask = whitelist
-                .as_deref()
-                .map(|w| rec.vocab.build_whitelist_mask(w));
 
-            if let Some(ref b64) = base64 {
+            let infer_bytes = |raw_bytes: &[u8],
+                               label_src: Option<&str>,
+                               arena_opt: &mut Option<_>|
+             -> Result<(), String> {
                 let t0 = Instant::now();
-                let pred = rec.predict_base64(b64, &mut arena, decode, mask.as_deref())?;
-                let us = t0.elapsed().as_secs_f64() * 1e6;
-                if json {
-                    println!(
-                        "{{\"text\":{:?},\"confidence\":{:.4},\"latency_us\":{:.1}}}",
-                        pred.text, pred.confidence, us
-                    );
+                let wl_ref = whitelist.as_deref().filter(|s| !s.is_empty());
+
+                let (text, conf, eng_used) = if mode == OcrEngineMode::Ai {
+                    let vcfg = vlm_cfg
+                        .as_ref()
+                        .ok_or_else(|| "AI mode requires GEMINI_API_KEY / --ai-key".to_string())?;
+                    let txt = recognize_with_vlm(raw_bytes, vcfg, wl_ref)?;
+                    (
+                        txt,
+                        0.99f32,
+                        format!("ai:{:?}:{}", vcfg.provider, vcfg.model).to_ascii_lowercase(),
+                    )
                 } else {
-                    println!(
-                        "{} (conf={:.4}, {:.2} ms)",
-                        pred.text,
-                        pred.confidence,
-                        us / 1000.0
-                    );
-                }
-            } else if let Some(ref path) = input {
-                if path.is_dir() {
-                    let items = scan_image_files(path)?;
-                    let t0 = Instant::now();
-                    for (img_p, _) in &items {
-                        let pred =
-                            rec.predict_file(img_p, &mut arena, decode, mask.as_deref())?;
-                        if json {
-                            println!(
-                                "{{\"file\":{:?},\"text\":{:?},\"confidence\":{:.4}}}",
-                                img_p.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-                                pred.text,
-                                pred.confidence
-                            );
-                        } else {
-                            println!(
-                                "{}\t{}\t(conf={:.4})",
-                                img_p.display(),
-                                pred.text,
-                                pred.confidence
-                            );
+                    let rec = rec_opt.as_ref().unwrap();
+                    let arena = arena_opt.as_mut().unwrap();
+                    let mask = wl_ref.map(|w| rec.vocab.build_whitelist_mask(w));
+                    let mut p = rec.predict_bytes(raw_bytes, arena, decode, mask.as_deref())?;
+                    let mut eu = format!("local:{:?}", rec.quant_mode).to_ascii_lowercase();
+                    if mode == OcrEngineMode::Hybrid
+                        && (p.text.chars().count() < 3 || p.confidence < hybrid_threshold)
+                    {
+                        if let Some(ref vcfg) = vlm_cfg {
+                            if let Ok(ai_txt) = recognize_with_vlm(raw_bytes, vcfg, wl_ref) {
+                                if !ai_txt.is_empty() {
+                                    p.text = ai_txt;
+                                    p.confidence = 0.99;
+                                    eu = format!("hybrid->ai:{:?}:{}", vcfg.provider, vcfg.model)
+                                        .to_ascii_lowercase();
+                                }
+                            }
                         }
                     }
-                    if !json && !items.is_empty() {
+                    (p.text, p.confidence, eu)
+                };
+
+                let us = t0.elapsed().as_secs_f64() * 1e6;
+                if json {
+                    if let Some(src) = label_src {
                         println!(
-                            "[predict] Processed {} images in {:.2} ms ({:.3} ms/img)",
-                            items.len(),
-                            t0.elapsed().as_secs_f64() * 1000.0,
-                            t0.elapsed().as_secs_f64() * 1000.0 / (items.len() as f64)
-                        );
-                    }
-                } else {
-                    let t0 = Instant::now();
-                    let pred = rec.predict_file(path, &mut arena, decode, mask.as_deref())?;
-                    let us = t0.elapsed().as_secs_f64() * 1e6;
-                    if json {
-                        println!(
-                            "{{\"file\":{:?},\"text\":{:?},\"confidence\":{:.4},\"latency_us\":{:.1}}}",
-                            path.display().to_string(),
-                            pred.text,
-                            pred.confidence,
-                            us
+                            "{{\"file\":{:?},\"text\":{:?},\"confidence\":{:.4},\"engine_used\":{:?},\"latency_us\":{:.1}}}",
+                            src, text, conf, eng_used, us
                         );
                     } else {
                         println!(
-                            "{} (conf={:.4}, {:.2} ms)",
-                            pred.text,
-                            pred.confidence,
-                            us / 1000.0
+                            "{{\"text\":{:?},\"confidence\":{:.4},\"engine_used\":{:?},\"latency_us\":{:.1}}}",
+                            text, conf, eng_used, us
                         );
                     }
+                } else if let Some(src) = label_src {
+                    println!("{src}\t{text}\t(conf={conf:.4}, engine={eng_used}, {:.2} ms)", us / 1000.0);
+                } else {
+                    println!("{text} (conf={conf:.4}, engine={eng_used}, {:.2} ms)", us / 1000.0);
+                }
+                Ok(())
+            };
+
+            if let Some(ref b64) = base64 {
+                let raw = decode_base64_bytes(b64)?;
+                infer_bytes(&raw, None, &mut arena_opt)?;
+            } else if let Some(ref path) = input {
+                if path.is_dir() {
+                    let items = scan_image_files(path)?;
+                    for (img_p, _) in &items {
+                        let raw = std::fs::read(img_p).map_err(|e| e.to_string())?;
+                        let fname = img_p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        infer_bytes(&raw, Some(fname), &mut arena_opt)?;
+                    }
+                } else {
+                    let raw = std::fs::read(path)
+                        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+                    infer_bytes(&raw, None, &mut arena_opt)?;
                 }
             } else {
                 return Err("provide either --input <path|dir> or --base64 <str>".to_string());
@@ -590,12 +694,25 @@ fn run() -> Result<(), String> {
             port,
             workers,
             beam,
+            engine,
+            hybrid_threshold,
+            ai_provider,
+            ai_model,
+            ai_key,
+            ai_base_url,
+            auto_collect,
             max_body_mb,
             keep_alive_ms,
             api_key,
         } => {
-            let model = resolve_resource_path(&model);
-            let rec = Arc::new(Recognizer::load(&model)?);
+            let mut resolved = resolve_resource_path(&model);
+            if !resolved.exists() && model == Path::new("models/universal_int8.ci2t") {
+                let fallback = resolve_resource_path(Path::new("models/captcha_v2_int8.ci2t"));
+                if fallback.exists() {
+                    resolved = fallback;
+                }
+            }
+            let rec = Arc::new(Recognizer::load(&resolved)?);
             let default_workers = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
@@ -606,6 +723,21 @@ fn run() -> Result<(), String> {
             } else {
                 default_workers
             };
+            let vlm = VlmConfig::from_env_or_args(
+                ai_provider.as_deref(),
+                ai_model.as_deref(),
+                ai_key.as_deref(),
+                ai_base_url.as_deref(),
+            );
+            let default_engine = if engine.eq_ignore_ascii_case("auto") {
+                if vlm.is_some() {
+                    OcrEngineMode::Hybrid
+                } else {
+                    OcrEngineMode::Local
+                }
+            } else {
+                OcrEngineMode::from_str_loose(&engine)?
+            };
             let cfg = ApiConfig {
                 bind_addr: format!("{host}:{port}"),
                 workers: eff_workers,
@@ -613,6 +745,10 @@ fn run() -> Result<(), String> {
                 max_body_bytes: max_body_mb.max(1) * 1024 * 1024,
                 keep_alive_timeout_ms: keep_alive_ms,
                 api_key,
+                default_engine,
+                vlm,
+                hybrid_threshold,
+                auto_collect_dir: auto_collect,
             };
             run_api_server_blocking(rec, cfg)?;
         }

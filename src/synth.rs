@@ -25,50 +25,87 @@ impl Default for SynthConfig {
     fn default() -> Self {
         Self {
             width: 200,
-            height: 50,
-            min_len: 3,
-            max_len: 5,
-            num_crosses: 45,
-            num_dots: 160,
-            num_lines: 7,
-            wave_amp: 2.2,
-            max_char_rot_deg: 13.0,
+            height: 60,
+            min_len: 4,
+            max_len: 6,
+            num_crosses: 25,
+            num_dots: 110,
+            num_lines: 5,
+            wave_amp: 1.8,
+            max_char_rot_deg: 15.0,
             font_path: None,
             seed: 2026,
         }
     }
 }
 
-/// Auto-discover a system TrueType font if `--font` is omitted; falls back cleanly to built-in
-/// vector stroke rasterization if running in a headless/minimal environment with zero fonts.
-pub fn try_load_font(explicit: Option<&Path>) -> Option<FontArc> {
+/// Discover a diverse pool of system TrueType fonts (serif, sans-serif, narrow, monospace, bold)
+/// for multi-font universal OCR training, or load a single explicit `--font` path.
+pub fn load_font_pool(explicit: Option<&Path>) -> Vec<FontArc> {
+    let mut pool = Vec::new();
     if let Some(p) = explicit {
-        if let Ok(bytes) = std::fs::read(p) {
+        if p.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for e in rd.flatten() {
+                    let fp = e.path();
+                    if fp
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("ttf"))
+                        .unwrap_or(false)
+                    {
+                        if let Ok(bytes) = std::fs::read(&fp) {
+                            if let Ok(f) = FontArc::try_from_vec(bytes) {
+                                pool.push(f);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Ok(bytes) = std::fs::read(p) {
             if let Ok(f) = FontArc::try_from_vec(bytes) {
-                return Some(f);
+                pool.push(f);
             }
         }
+        if !pool.is_empty() {
+            return pool;
+        }
     }
+
     let candidates = [
         r"C:\Windows\Fonts\arialbd.ttf",
         r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\ARIALNB.TTF",
+        r"C:\Windows\Fonts\ariblk.ttf",
+        r"C:\Windows\Fonts\bahnschrift.ttf",
+        r"C:\Windows\Fonts\BOOKOSB.TTF",
+        r"C:\Windows\Fonts\cambriab.ttf",
+        r"C:\Windows\Fonts\Candarab.ttf",
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        r"C:\Windows\Fonts\CENTURY.TTF",
         r"C:\Windows\Fonts\timesbd.ttf",
         r"C:\Windows\Fonts\times.ttf",
+        r"C:\Windows\Fonts\courbd.ttf",
+        r"C:\Windows\Fonts\verdanab.ttf",
+        r"C:\Windows\Fonts\tahomabd.ttf",
+        r"C:\Windows\Fonts\trebucbd.ttf",
+        r"C:\Windows\Fonts\georgiab.ttf",
         r"C:\Windows\Fonts\consolab.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     ];
     for c in candidates {
         let p = Path::new(c);
         if p.exists() {
             if let Ok(bytes) = std::fs::read(p) {
                 if let Ok(f) = FontArc::try_from_vec(bytes) {
-                    return Some(f);
+                    pool.push(f);
                 }
             }
         }
     }
-    None
+    pool
 }
 
 /// Anti-aliased thick segment drawer on floating-point grayscale canvas (`0.0 = black, 255.0 = white`).
@@ -113,7 +150,7 @@ fn draw_aa_segment(
     }
 }
 
-/// Built-in 5x7 normalized vector stroke fallback for `0-9`, `A-Z`, `a-z` so generation never fails without `.ttf`.
+/// Built-in normalized vector stroke fallback for `0-9`, `A-Z`, `a-z`.
 fn fallback_glyph_strokes(ch: char) -> &'static [([f32; 2], [f32; 2])] {
     match ch.to_ascii_uppercase() {
         '0' => &[([0.1,0.1],[0.9,0.1]),([0.9,0.1],[0.9,0.9]),([0.9,0.9],[0.1,0.9]),([0.1,0.9],[0.1,0.1])],
@@ -156,7 +193,61 @@ fn fallback_glyph_strokes(ch: char) -> &'static [([f32; 2], [f32; 2])] {
     }
 }
 
-/// Render a single synthetic noisy text image `(width x height)` grayscale.
+#[allow(clippy::too_many_arguments)]
+fn stamp_rotated_mask(
+    canvas: &mut [f32],
+    w: usize,
+    h: usize,
+    mask: &[f32],
+    mw: usize,
+    mh: usize,
+    gw: f32,
+    gh: f32,
+    cx: f32,
+    cy: f32,
+    cos_a: f32,
+    sin_a: f32,
+    ink: f32,
+) {
+    let rad = (gw.hypot(gh) * 0.62).ceil() as isize + 2;
+    for dy in -rad..=rad {
+        let py = cy.round() as isize + dy;
+        if py < 0 || py >= h as isize {
+            continue;
+        }
+        for dx in -rad..=rad {
+            let px = cx.round() as isize + dx;
+            if px < 0 || px >= w as isize {
+                continue;
+            }
+            let rx = (dx as f32) * cos_a + (dy as f32) * sin_a + gw * 0.5;
+            let ry = -(dx as f32) * sin_a + (dy as f32) * cos_a + gh * 0.5;
+            if rx >= 0.0 && rx < (mw - 1) as f32 && ry >= 0.0 && ry < (mh - 1) as f32 {
+                let x0 = rx.floor() as usize;
+                let y0 = ry.floor() as usize;
+                let wx = rx - x0 as f32;
+                let wy = ry - y0 as f32;
+                let c00 = mask[y0 * mw + x0];
+                let c01 = mask[y0 * mw + x0 + 1];
+                let c10 = mask[(y0 + 1) * mw + x0];
+                let c11 = mask[(y0 + 1) * mw + x0 + 1];
+                let cov =
+                    (c00 + wx * (c01 - c00)) * (1.0 - wy) + (c10 + wx * (c11 - c10)) * wy;
+                if cov > 0.01 {
+                    let dst_i = (py as usize) * w + (px as usize);
+                    canvas[dst_i] = canvas[dst_i] * (1.0 - cov) + ink * cov;
+                }
+            }
+        }
+    }
+}
+
+/// Render a single synthetic multi-style noisy text image `(width x height)` grayscale.
+/// Covers:
+/// - Variable background gradients & flat white canvases
+/// - Optional 3D gray drop-shadows behind strokes
+/// - Tight/overlapping vs normal kerning & left/center/wide-margin placement
+/// - Thick diagonal/horizontal strike-through lines, Bezier curves, `+` crosses, and dots
 pub fn render_synthetic_captcha(
     label: &str,
     cfg: &SynthConfig,
@@ -164,110 +255,173 @@ pub fn render_synthetic_captcha(
     rng: &mut impl Rng,
 ) -> GrayImage {
     let (w, h) = (cfg.width, cfg.height);
-    let bg_level = rng.gen_range(235.0f32..=255.0);
-    let mut canvas = vec![bg_level; w * h];
+    let bg_left = rng.gen_range(210.0f32..=255.0);
+    let bg_right = if rng.gen_bool(0.45) {
+        rng.gen_range(220.0f32..=255.0)
+    } else {
+        bg_left
+    };
+    let mut canvas = vec![255.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let t = (x as f32) / ((w.max(2) - 1) as f32);
+            canvas[y * w + x] = bg_left + t * (bg_right - bg_left);
+        }
+    }
 
     let chars: Vec<char> = label.chars().collect();
     let n = chars.len().max(1);
-    let char_step = ((w as f32 * 0.72) / (n.max(4) as f32)).clamp(14.0, 32.0);
+
+    // Randomize kerning density: 45% tight overlapping strokes, 55% normal/medium spacing
+    let tight_kerning = rng.gen_bool(0.45);
+    let step_ratio = if tight_kerning {
+        rng.gen_range(0.36f32..=0.52)
+    } else {
+        rng.gen_range(0.54f32..=0.78)
+    };
+    let max_step = ((w as f32 * 0.78) / (n as f32)).max(11.0);
+    let char_step = ((h as f32) * step_ratio).clamp(11.0, max_step.min(30.0));
     let total_w = (n as f32) * char_step;
-    let start_x = ((w as f32 - total_w) * 0.5 + rng.gen_range(-8.0..=8.0)).max(6.0);
 
-    for (idx, &ch) in chars.iter().enumerate() {
-        let cx = start_x + (idx as f32 + 0.5) * char_step + rng.gen_range(-2.0..=2.0);
-        let cy = (h as f32) * 0.52 + rng.gen_range(-3.5..=3.5);
-        let angle = rng
-            .gen_range(-cfg.max_char_rot_deg..=cfg.max_char_rot_deg)
-            .to_radians();
-        let cos_a = angle.cos();
-        let sin_a = angle.sin();
-        let ink = rng.gen_range(0.0f32..=45.0);
-
-        if let Some(f) = font {
-            let px_size = (h as f32 * rng.gen_range(0.68..=0.80)).max(20.0);
-            let scaled = f.as_scaled(PxScale::from(px_size));
-            let glyph_id = scaled.glyph_id(ch);
-            let glyph = glyph_id.with_scale_and_position(PxScale::from(px_size), ab_glyph::point(0.0, 0.0));
-
-            if let Some(outlined) = f.outline_glyph(glyph) {
-                let bb = outlined.px_bounds();
-                let gw = bb.width().max(1.0);
-                let gh = bb.height().max(1.0);
-                let mut mask = vec![0.0f32; (gw.ceil() as usize + 2) * (gh.ceil() as usize + 2)];
-                let mw = gw.ceil() as usize + 2;
-                let mh = gh.ceil() as usize + 2;
-
-                outlined.draw(|gx, gy, cov| {
-                    let ix = (gx as usize).min(mw - 1);
-                    let iy = (gy as usize).min(mh - 1);
-                    mask[iy * mw + ix] = cov;
-                });
-
-                // Inverse-map rotated bounding box onto canvas with bilinear sampling
-                let rad = (gw.hypot(gh) * 0.6).ceil() as isize + 2;
-                for dy in -rad..=rad {
-                    let py = cy.round() as isize + dy;
-                    if py < 0 || py >= h as isize {
-                        continue;
-                    }
-                    for dx in -rad..=rad {
-                        let px = cx.round() as isize + dx;
-                        if px < 0 || px >= w as isize {
-                            continue;
-                        }
-                        let rx = (dx as f32) * cos_a + (dy as f32) * sin_a + gw * 0.5;
-                        let ry = -(dx as f32) * sin_a + (dy as f32) * cos_a + gh * 0.5;
-                        if rx >= 0.0 && rx < (mw - 1) as f32 && ry >= 0.0 && ry < (mh - 1) as f32 {
-                            let x0 = rx.floor() as usize;
-                            let y0 = ry.floor() as usize;
-                            let wx = rx - x0 as f32;
-                            let wy = ry - y0 as f32;
-                            let c00 = mask[y0 * mw + x0];
-                            let c01 = mask[y0 * mw + x0 + 1];
-                            let c10 = mask[(y0 + 1) * mw + x0];
-                            let c11 = mask[(y0 + 1) * mw + x0 + 1];
-                            let cov = (c00 + wx * (c01 - c00)) * (1.0 - wy)
-                                + (c10 + wx * (c11 - c10)) * wy;
-                            if cov > 0.01 {
-                                let dst_i = (py as usize) * w + (px as usize);
-                                canvas[dst_i] = canvas[dst_i] * (1.0 - cov) + ink * cov;
-                            }
-                        }
-                    }
-                }
-            }
+    // Randomize horizontal placement (left-aligned with wide right margin, centered, or slightly shifted)
+    let free_w = (w as f32 - total_w - 16.0).max(0.0);
+    let start_x = 8.0
+        + if rng.gen_bool(0.35) {
+            rng.gen_range(0.0..=(free_w * 0.25).max(0.1))
         } else {
-            let box_w = char_step * 0.75;
-            let box_h = if ch.is_ascii_lowercase() {
-                (h as f32) * 0.44
+            free_w * rng.gen_range(0.25..=0.75)
+        };
+    let end_x = (start_x + total_w).min(w as f32 - 4.0);
+
+    let has_drop_shadow = rng.gen_bool(0.55);
+    let shadow_dx = rng.gen_range(1.8f32..=3.6);
+    let shadow_dy = rng.gen_range(1.5f32..=3.2);
+    let shadow_gray = rng.gen_range(145.0f32..=195.0);
+
+    // Precompute per-character layout so drop shadows render cleanly underneath all foreground glyphs
+    struct CharPlacement {
+        ch: char,
+        cx: f32,
+        cy: f32,
+        px_size: f32,
+        cos_a: f32,
+        sin_a: f32,
+        ink: f32,
+    }
+    let base_ink = rng.gen_range(5.0f32..=65.0);
+    let placements: Vec<CharPlacement> = chars
+        .iter()
+        .enumerate()
+        .map(|(idx, &ch)| {
+            let cx = start_x + (idx as f32 + 0.5) * char_step + rng.gen_range(-1.8..=1.8);
+            let cy = (h as f32) * rng.gen_range(0.44..=0.60);
+            let px_size = (h as f32 * rng.gen_range(0.60..=0.84)).max(20.0);
+            let angle = rng
+                .gen_range(-cfg.max_char_rot_deg..=cfg.max_char_rot_deg)
+                .to_radians();
+            let ink = (base_ink + rng.gen_range(-12.0..=18.0)).clamp(0.0, 95.0);
+            CharPlacement {
+                ch,
+                cx,
+                cy,
+                px_size,
+                cos_a: angle.cos(),
+                sin_a: angle.sin(),
+                ink,
+            }
+        })
+        .collect();
+
+    for pass in 0..2 {
+        if pass == 0 && !has_drop_shadow {
+            continue;
+        }
+        for p in &placements {
+            let (draw_x, draw_y, draw_ink) = if pass == 0 {
+                (p.cx + shadow_dx, p.cy + shadow_dy, shadow_gray)
             } else {
-                (h as f32) * 0.60
+                (p.cx, p.cy, p.ink)
             };
-            for &(p0, p1) in fallback_glyph_strokes(ch) {
-                let lx0 = (p0[0] - 0.5) * box_w;
-                let ly0 = (p0[1] - 0.5) * box_h;
-                let lx1 = (p1[0] - 0.5) * box_w;
-                let ly1 = (p1[1] - 0.5) * box_h;
-                let wx0 = cx + lx0 * cos_a - ly0 * sin_a;
-                let wy0 = cy + lx0 * sin_a + ly0 * cos_a;
-                let wx1 = cx + lx1 * cos_a - ly1 * sin_a;
-                let wy1 = cy + lx1 * sin_a + ly1 * cos_a;
-                draw_aa_segment(&mut canvas, w, h, wx0, wy0, wx1, wy1, 1.35, ink);
+
+            if let Some(f) = font {
+                let scaled = f.as_scaled(PxScale::from(p.px_size));
+                let glyph_id = scaled.glyph_id(p.ch);
+                let glyph = glyph_id
+                    .with_scale_and_position(PxScale::from(p.px_size), ab_glyph::point(0.0, 0.0));
+
+                if let Some(outlined) = f.outline_glyph(glyph) {
+                    let bb = outlined.px_bounds();
+                    let gw = bb.width().max(1.0);
+                    let gh = bb.height().max(1.0);
+                    let mw = gw.ceil() as usize + 2;
+                    let mh = gh.ceil() as usize + 2;
+                    let mut mask = vec![0.0f32; mw * mh];
+                    outlined.draw(|gx, gy, cov| {
+                        let ix = (gx as usize).min(mw - 1);
+                        let iy = (gy as usize).min(mh - 1);
+                        mask[iy * mw + ix] = cov;
+                    });
+                    stamp_rotated_mask(
+                        &mut canvas,
+                        w,
+                        h,
+                        &mask,
+                        mw,
+                        mh,
+                        gw,
+                        gh,
+                        draw_x,
+                        draw_y,
+                        p.cos_a,
+                        p.sin_a,
+                        draw_ink,
+                    );
+                }
+            } else {
+                let box_w = char_step * 0.78;
+                let box_h = if p.ch.is_ascii_lowercase() {
+                    (h as f32) * 0.44
+                } else {
+                    (h as f32) * 0.62
+                };
+                for &(p0, p1) in fallback_glyph_strokes(p.ch) {
+                    let lx0 = (p0[0] - 0.5) * box_w;
+                    let ly0 = (p0[1] - 0.5) * box_h;
+                    let lx1 = (p1[0] - 0.5) * box_w;
+                    let ly1 = (p1[1] - 0.5) * box_h;
+                    let wx0 = draw_x + lx0 * p.cos_a - ly0 * p.sin_a;
+                    let wy0 = draw_y + lx0 * p.sin_a + ly0 * p.cos_a;
+                    let wx1 = draw_x + lx1 * p.cos_a - ly1 * p.sin_a;
+                    let wy1 = draw_y + lx1 * p.sin_a + ly1 * p.cos_a;
+                    draw_aa_segment(&mut canvas, w, h, wx0, wy0, wx1, wy1, 1.4, draw_ink);
+                }
             }
         }
     }
 
-    // Apply mild global sine-wave horizontal/vertical distortion
-    if cfg.wave_amp > 0.05 {
+    // Prominent diagonal/horizontal strike-through line cutting directly across the text span (70% prob)
+    if rng.gen_bool(0.70) {
+        let sx0 = (start_x - rng.gen_range(2.0..=10.0)).max(1.0);
+        let sx1 = (end_x + rng.gen_range(4.0..=16.0)).min((w - 2) as f32);
+        let sy0 = (h as f32) * rng.gen_range(0.22..=0.78);
+        let sy1 = (h as f32) * rng.gen_range(0.22..=0.78);
+        let strike_rad = rng.gen_range(0.95..=1.85);
+        let strike_ink = (base_ink + rng.gen_range(-10.0..=25.0)).clamp(5.0, 100.0);
+        draw_aa_segment(&mut canvas, w, h, sx0, sy0, sx1, sy1, strike_rad, strike_ink);
+    }
+
+    // Mild global sine-wave distortion (65% prob)
+    if cfg.wave_amp > 0.05 && rng.gen_bool(0.65) {
+        let amp = rng.gen_range(0.5..=cfg.wave_amp);
         let phase_x = rng.gen_range(0.0f32..std::f32::consts::TAU);
         let phase_y = rng.gen_range(0.0f32..std::f32::consts::TAU);
-        let freq_x = rng.gen_range(0.06f32..=0.11);
-        let freq_y = rng.gen_range(0.04f32..=0.08);
+        let freq_x = rng.gen_range(0.06f32..=0.12);
+        let freq_y = rng.gen_range(0.04f32..=0.09);
         let prev = canvas.clone();
         for y in 0..h {
-            let shift_x = cfg.wave_amp * ((y as f32) * freq_x + phase_x).sin();
+            let shift_x = amp * ((y as f32) * freq_x + phase_x).sin();
             for x in 0..w {
-                let shift_y = (cfg.wave_amp * 0.6) * ((x as f32) * freq_y + phase_y).cos();
+                let shift_y = (amp * 0.55) * ((x as f32) * freq_y + phase_y).cos();
                 let sx = (x as f32 + shift_x).clamp(0.0, (w - 1) as f32);
                 let sy = (y as f32 + shift_y).clamp(0.0, (h - 1) as f32);
                 let x0 = sx.floor() as usize;
@@ -283,41 +437,41 @@ pub fn render_synthetic_captcha(
         }
     }
 
-    // Add 5-pixel `+` cross markers (matching solve_captcha_pycaptcha clutter)
-    for _ in 0..cfg.num_crosses {
-        if w > 3 && h > 3 {
-            let x = rng.gen_range(1..w - 1);
-            let y = rng.gen_range(1..h - 1);
-            let g = rng.gen_range(0.0f32..=60.0);
-            for (dx, dy) in [(0isize, 0isize), (1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let px = (x as isize + dx) as usize;
-                let py = (y as isize + dy) as usize;
-                canvas[py * w + px] = g;
+    // Optional background clutter (varied intensity from completely clean background to heavy clutter)
+    let clutter_mode = rng.gen_range(0..100);
+    if clutter_mode >= 35 {
+        let crosses = rng.gen_range(0..=cfg.num_crosses);
+        for _ in 0..crosses {
+            if w > 3 && h > 3 {
+                let x = rng.gen_range(1..w - 1);
+                let y = rng.gen_range(1..h - 1);
+                let g = rng.gen_range(20.0f32..=110.0);
+                for (dx, dy) in [(0isize, 0isize), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let px = (x as isize + dx) as usize;
+                    let py = (y as isize + dy) as usize;
+                    canvas[py * w + px] = canvas[py * w + px].min(g);
+                }
             }
         }
-    }
 
-    // Add blurry gray noise dots
-    for _ in 0..cfg.num_dots {
-        let x = rng.gen_range(0..w);
-        let y = rng.gen_range(0..h);
-        let g = rng.gen_range(95.0f32..=185.0);
-        canvas[y * w + x] = canvas[y * w + x].min(g);
-    }
+        let dots = rng.gen_range(0..=cfg.num_dots);
+        for _ in 0..dots {
+            let x = rng.gen_range(0..w);
+            let y = rng.gen_range(0..h);
+            let g = rng.gen_range(110.0f32..=205.0);
+            canvas[y * w + x] = canvas[y * w + x].min(g);
+        }
 
-    // Add intersecting straight & strike-through noise lines
-    for i in 0..cfg.num_lines {
-        let x0 = rng.gen_range(0.0..w as f32);
-        let y0 = rng.gen_range(0.0..h as f32);
-        let x1 = rng.gen_range(0.0..w as f32);
-        let y1 = rng.gen_range(0.0..h as f32);
-        let radius = if i == 0 {
-            rng.gen_range(0.8..=1.3)
-        } else {
-            rng.gen_range(0.4..=0.7)
-        };
-        let gray = rng.gen_range(10.0f32..=110.0);
-        draw_aa_segment(&mut canvas, w, h, x0, y0, x1, y1, radius, gray);
+        let extra_lines = rng.gen_range(0..=cfg.num_lines);
+        for _ in 0..extra_lines {
+            let x0 = rng.gen_range(0.0..w as f32);
+            let y0 = rng.gen_range(0.0..h as f32);
+            let x1 = rng.gen_range(0.0..w as f32);
+            let y1 = rng.gen_range(0.0..h as f32);
+            let radius = rng.gen_range(0.35..=0.75);
+            let gray = rng.gen_range(40.0f32..=145.0);
+            draw_aa_segment(&mut canvas, w, h, x0, y0, x1, y1, radius, gray);
+        }
     }
 
     let mut out = GrayImage::new(w as u32, h as u32);
@@ -327,8 +481,9 @@ pub fn render_synthetic_captcha(
     out
 }
 
-/// Generate `train_count` and `val_count` synthetic PNG samples in parallel under `out_dir/train` and `out_dir/val`.
-/// Uses `<label>.<idx>.png` naming to prevent NTFS case-insensitive filename collisions.
+/// Generate `train_count` and `val_count` multi-font, multi-style synthetic PNG samples in parallel.
+/// Automatically mixes 38% pure-digit sequences (`0-9`) + 62% full-charset sequences whenever
+/// the vocabulary contains both digits and letters, improving real-world numeric disambiguation.
 pub fn generate_synthetic_dataset(
     out_dir: &Path,
     vocab: &Vocab,
@@ -344,8 +499,15 @@ pub fn generate_synthetic_dataset(
     std::fs::create_dir_all(&train_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&val_dir).map_err(|e| e.to_string())?;
 
-    let font = try_load_font(cfg.font_path.as_deref());
+    let font_pool = load_font_pool(cfg.font_path.as_deref());
+    println!(
+        "[generate] Loaded {} system/custom TrueType font(s) for multi-style synthesis",
+        font_pool.len()
+    );
     let chars = vocab.chars();
+    let digit_subset: Vec<char> = chars.iter().copied().filter(|c| c.is_ascii_digit()).collect();
+    let has_mixed_digits_and_alpha =
+        digit_subset.len() >= 5 && digit_subset.len() < chars.len();
 
     let gen_split = |dir: &Path, count: usize, seed_offset: u64| -> Result<(), String> {
         (0..count).into_par_iter().try_for_each(|i| {
@@ -355,10 +517,21 @@ pub fn generate_synthetic_dataset(
                     .wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             );
             let len = rng.gen_range(cfg.min_len..=cfg.max_len);
+            let active_pool: &[char] = if has_mixed_digits_and_alpha && rng.gen_bool(0.38) {
+                &digit_subset
+            } else {
+                chars
+            };
             let label: String = (0..len)
-                .map(|_| chars[rng.gen_range(0..chars.len())])
+                .map(|_| active_pool[rng.gen_range(0..active_pool.len())])
                 .collect();
-            let img = render_synthetic_captcha(&label, cfg, font.as_ref(), &mut rng);
+
+            let chosen_font = if font_pool.is_empty() {
+                None
+            } else {
+                Some(&font_pool[rng.gen_range(0..font_pool.len())])
+            };
+            let img = render_synthetic_captcha(&label, cfg, chosen_font, &mut rng);
             let path = dir.join(format!("{label}.{i}.png"));
             img.save(&path)
                 .map_err(|e| format!("failed saving {}: {e}", path.display()))
@@ -379,8 +552,10 @@ mod tests {
         let cfg = SynthConfig::default();
         let mut rng = ChaCha8Rng::seed_from_u64(7);
         let img_fallback = render_synthetic_captcha("aB3x9", &cfg, None, &mut rng);
-        assert_eq!(img_fallback.dimensions(), (200, 50));
-        // Ensure non-blank ink strokes exist
+        assert_eq!(
+            img_fallback.dimensions(),
+            (cfg.width as u32, cfg.height as u32)
+        );
         let dark_pixels = img_fallback.as_raw().iter().filter(|&&p| p < 128).count();
         assert!(dark_pixels > 50);
     }

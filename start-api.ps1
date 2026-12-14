@@ -16,7 +16,12 @@ if (-not (Test-Path $Exe)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($Model)) {
-    $Model = Join-Path $Root "models\captcha_v2_int8.ci2t"
+    $Univ = Join-Path $Root "models\universal_int8.ci2t"
+    if (Test-Path $Univ) {
+        $Model = $Univ
+    } else {
+        $Model = Join-Path $Root "models\captcha_v2_int8.ci2t"
+    }
 }
 
 & $Exe serve --model $Model --host $HostAddr --port $Port --workers $Workers --beam $Beam

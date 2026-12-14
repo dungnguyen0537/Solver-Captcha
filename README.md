@@ -23,10 +23,15 @@ Hệ thống tổng hợp và khắc phục triệt để các điểm nghẽn t
    - Vi nhân `AVX2 + FMA` (`8x8` SGEMM + hàm kích hoạt `SiLU` xấp xỉ đa thức Cephes bậc 5 vector hóa `_mm256` + `im2col` copy theo dòng liên tục).
    - Bộ đệm `ScratchArena` cấp phát đúng 1 lần duy nhất (~1.2–1.6 MB/luồng) và tái sử dụng xuyên suốt (**0 lệnh cấp phát heap `malloc`/`free` trên mỗi lần nhận dạng**).
 
-5. **Tiền xử lý & Giải mã chuẩn xác**:
-   - Tự động trộn kênh trong suốt **RGBA trên nền trắng** (tránh lỗi ảnh nền trong suốt chữ đen như bộ `captcha_images_v2` bị biến thành đen đặc khi bỏ kênh Alpha).
+5. **Tiền xử lý thông minh & Giải mã chuẩn xác**:
+   - Tự động trộn kênh trong suốt **RGBA trên nền trắng**, tăng tương phản mực màu trên bóng đổ xám (**Chroma-Aware Ink**) và tự động cắt sát khung chữ bỏ qua viền trắng thừa (**Foreground Auto-Crop**).
    - **Co giãn giữ nguyên tỷ lệ khung hình (Aspect-Ratio-Preserving Bilinear Resize) + đệm viền phải tự động** đồng nhất tuyệt đối giữa Train, Eval và Predict.
-   - Hỗ trợ cả giải mã **Greedy CTC** siêu tốc lẫn **Prefix LogSumExp Beam Search** (gộp xác suất các đường đi trùng tiền tố) kèm bộ lọc giới hạn tập ký tự `--whitelist` ngay tại thời điểm chạy.
+   - Hỗ trợ cả giải mã **Greedy CTC** siêu tốc lẫn **Prefix LogSumExp Beam Search** kèm bộ lọc giới hạn tập ký tự `--whitelist`.
+
+6. **Kiến trúc Hybrid 2 tầng (`Local Rust INT8` + `Zero-Shot Vision AI` + Tự động thu thập mẫu)**:
+   - **Tầng 1 (`local:int8`, ~`1.4 ms`, 0 tốn phí)**: Nhận dạng siêu tốc tại chỗ bằng mô hình tổng quát `models/universal_int8.ci2t` (`36` ký tự `0-9a-z`, huấn luyện đa phông chữ).
+   - **Tầng 2 (`Vision AI`, không cần train dataset)**: Tích hợp trực tiếp **Google Gemini Vision** (`gemini-3.5-flash-lite`), **OpenAI / OpenRouter / Groq / vLLM** (`/v1/chat/completions`), và **Local Ollama** (`qwen2.5vl`, `minicpm-v`).
+   - **Chế độ `hybrid` tự động**: Ưu tiên chạy Local `1.4 ms`; khi gặp phông chữ/kiểu nhiễu mới ngoài tập huấn luyện (`confidence < 0.93` hoặc thiếu ký tự trong vocab), hệ thống tự động chuyển tiếp sang Vision AI để đạt độ chính xác tối đa, đồng thời hỗ trợ `--auto-collect` tự động lưu nhãn chuẩn từ AI để fine-tune ngược lại mô hình Local mà không cần gán nhãn thủ công.
 
 ## 2. Cấu trúc thư mục
 
@@ -49,7 +54,8 @@ Captcha-I2T/
     ├── data.rs          # Nạp dữ liệu song song, chia tập train/val, Augmentation chỉ áp dụng trên train
     ├── model.rs         # Đồ thị huấn luyện OcrTrainModel (các cấu hình nano | lite | base)
     ├── infer.rs         # Trình đóng gói nhị phân .ci2t, ScratchArena 0-alloc, bộ nhận dạng Recognizer
-    ├── api.rs           # Máy chủ HTTP/1.1 Keep-Alive REST API đa luồng (0 crate phụ thuộc ngoài, Web Playground)
+    ├── vlm.rs           # Tích hợp Vision AI đa nền tảng (Gemini / OpenAI / Ollama) & Auto-Distillation
+    ├── api.rs           # Máy chủ HTTP/1.1 Keep-Alive REST API đa luồng + giao diện Web Playground Hybrid
     ├── train.rs         # Vòng lặp huấn luyện đa luồng Rayon, lịch Cosine Warmup LR, xuất .ci2t tốt nhất
     └── main.rs          # Giao diện dòng lệnh CLI (generate | train | export | predict | eval | bench | serve)
 ```
@@ -119,20 +125,23 @@ $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("examples\226md.png"))
 Máy chủ API viết thuần trên `std::net` (không kéo thêm runtime cồng kềnh), hỗ trợ kết nối bền vững `Keep-Alive`, `CORS`, `Transfer-Encoding: chunked`, `Expect: 100-continue` và hồ luồng cố định tái sử dụng `ScratchArena` (0 cấp phát lại vùng nhớ suy luận trên mỗi request):
 
 ```powershell
-# Bước 1 (Terminal 1 - hoặc chạy ngầm): Di chuyển vào thư mục dự án và bật API Server
+# Cấu hình khóa Vision AI (tự động nạp từ file .env ở thư mục gốc)
+Copy-Item .env.example .env
+# Điền GEMINI_API_KEY=... (hoặc OPENAI_API_KEY / OLLAMA_MODEL) vào .env
+
+# Bước 1 (Terminal 1 - hoặc chạy ngầm): Bật API Server ở chế độ Hybrid (Local 1.4ms + Vision AI Fallback)
 cd C:\Captcha-I2T
 .\start-api.ps1
 
-# Hoặc gọi trực tiếp file thực thi:
+# Hoặc gọi trực tiếp kèm cờ tự động thu thập mẫu khó do AI giải (--auto-collect):
 .\target\release\captcha-i2t.exe serve `
-  --model models\captcha_v2_int8.ci2t `
+  --model models\universal_int8.ci2t `
   --host 0.0.0.0 `
   --port 8080 `
   --workers 8 `
-  --beam 5
-
-# Bật xác thực bằng khóa bảo mật (Bearer Token hoặc header X-API-Key)
-.\target\release\captcha-i2t.exe serve --model models\captcha_v2_int8.ci2t --port 8080 --api-key "mat_khau_bi_mat"
+  --engine hybrid `
+  --hybrid-threshold 0.93 `
+  --auto-collect dataset_auto
 ```
 
 #### Danh sách các Endpoint API
@@ -154,8 +163,11 @@ cd C:\Captcha-I2T
 # Chạy script tự động kiểm thử tất cả định dạng trong 1 lệnh:
 .\test-api.ps1
 
-# 1) Upload file trực tiếp qua multipart/form-data (curl)
-curl.exe -X POST "http://127.0.0.1:8080/v1/ocr" -F "file=@examples/226md.png" -F "beam=5"
+# 1) Chế độ Hybrid mặc định (ưu tiên Local 1.4ms, tự động gọi Gemini AI nếu ảnh lạ/khó)
+curl.exe -X POST "http://127.0.0.1:8080/v1/ocr" -F "file=@examples/226md.png" -F "engine=hybrid"
+
+# 2) Chỉ định trực tiếp Vision AI Zero-Shot (chuẩn xác tối đa trên mọi loại ảnh chưa từng train)
+curl.exe -X POST "http://127.0.0.1:8080/v1/ocr" -F "file=@examples/226md.png" -F "engine=ai"
 
 # 2) Gửi trực tiếp byte ảnh nhị phân thô (tốc độ cao nhất, không tốn chi phí mã hóa Base64)
 curl.exe -X POST "http://127.0.0.1:8080/v1/ocr?beam=5&whitelist=2345678bcdefgmnpwxy" `
@@ -211,5 +223,6 @@ fn nhan_dang() -> Result<(), String> {
 | Thông lượng đa luồng (`8` luồng, in-memory) | **`4,043 ảnh/giây`** | **`2,806 ảnh/giây`** |
 | HTTP/1.1 API (`POST /v1/ocr`, kèm giải nén PNG) | — | **`1.662 ms/req`** (1 client) / **`2,046 HTTP req/giây`** (8 clients đồng thời) |
 | Tổng RAM tiến trình `serve` (`WorkingSet64`, 8 workers) | — | **`23.67 MB` – `25.64 MB`** (ổn định sau >1,200 HTTP requests) |
-| Độ chính xác trên tập `captcha_images_v2` (`val`) | — | **`100.00%` (`104/104` chuỗi)**, `100.00%` ký tự (đạt mốc `100%` đầu tiên từ Epoch 13 ~ `68 giây` huấn luyện CPU) |
+| Độ chính xác trên tập `captcha_images_v2` (`val`) | — | **`100.00%` (`104/104` chuỗi)** (`models/captcha_v2_int8.ci2t`) |
+| Mô hình tổng quát đa phông `models/universal_int8.ci2t` | — | **`417.4 KB`**, `36` ký tự (`0-9a-z`), `18` phông chữ + bóng đổ + gạch chéo: **`98.85%` ký tự / `94.79%` chuỗi** (+ tầng 2 **Gemini 3.5 Flash-Lite** xử lý Zero-Shot mọi phông lạ) |
 

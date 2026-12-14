@@ -772,7 +772,8 @@ impl Recognizer {
         write_u32(&mut buf, self.preprocess.img_w as u32);
         let flags = (u32::from(self.preprocess.denoise))
             | (u32::from(self.preprocess.auto_contrast) << 1)
-            | (u32::from(self.preprocess.invert_dark_bg) << 2);
+            | (u32::from(self.preprocess.invert_dark_bg) << 2)
+            | (u32::from(self.preprocess.auto_crop) << 3);
         write_u32(&mut buf, flags);
 
         for &c in &self.channels {
@@ -853,6 +854,7 @@ impl Recognizer {
             denoise: (flags & 1) != 0,
             auto_contrast: (flags & 2) != 0,
             invert_dark_bg: (flags & 4) != 0,
+            auto_crop: (flags & 8) != 0,
         };
 
         let mut channels = [0usize; 5];
