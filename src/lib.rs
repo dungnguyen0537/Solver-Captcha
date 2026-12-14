@@ -1,3 +1,4 @@
+pub mod api;
 pub mod ctc;
 pub mod data;
 pub mod infer;

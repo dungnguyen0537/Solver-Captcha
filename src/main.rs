@@ -1,3 +1,4 @@
+use captcha_i2t::api::{run_api_server_blocking, ApiConfig};
 use captcha_i2t::data::{load_dataset, load_samples_from_list, scan_image_files};
 use captcha_i2t::infer::{DecodeMode, QuantMode, Recognizer};
 use captcha_i2t::model::{ArchPreset, OcrTrainModel};
@@ -9,6 +10,7 @@ use clap::{Parser, Subcommand};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -149,6 +151,31 @@ enum Commands {
         iters: usize,
         #[arg(long, default_value_t = 0)]
         beam: usize,
+    },
+
+    /// Launch high-throughput zero-allocation HTTP/1.1 Keep-Alive REST API server + Web Playground
+    Serve {
+        #[arg(long, default_value = "models/captcha_v2_int8.ci2t")]
+        model: PathBuf,
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Worker threads (0 = auto-detect logical CPU cores)
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
+        /// Default beam width when omitted by client (0 = Greedy, >= 2 = Prefix Beam Search)
+        #[arg(long, default_value_t = 0)]
+        beam: usize,
+        /// Maximum allowed HTTP request body size in megabytes
+        #[arg(long, default_value_t = 8)]
+        max_body_mb: usize,
+        /// Idle HTTP Keep-Alive timeout in milliseconds
+        #[arg(long, default_value_t = 5000)]
+        keep_alive_ms: u64,
+        /// Optional Bearer / X-API-Key authentication token
+        #[arg(long)]
+        api_key: Option<String>,
     },
 }
 
@@ -525,6 +552,38 @@ fn run() -> Result<(), String> {
                 qps,
                 rayon::current_num_threads()
             );
+        }
+
+        Commands::Serve {
+            model,
+            host,
+            port,
+            workers,
+            beam,
+            max_body_mb,
+            keep_alive_ms,
+            api_key,
+        } => {
+            let rec = Arc::new(Recognizer::load(&model)?);
+            let default_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let eff_workers = if workers > 0 {
+                workers
+            } else if cli.threads > 0 {
+                cli.threads
+            } else {
+                default_workers
+            };
+            let cfg = ApiConfig {
+                bind_addr: format!("{host}:{port}"),
+                workers: eff_workers,
+                default_beam: beam,
+                max_body_bytes: max_body_mb.max(1) * 1024 * 1024,
+                keep_alive_timeout_ms: keep_alive_ms,
+                api_key,
+            };
+            run_api_server_blocking(rec, cfg)?;
         }
     }
 

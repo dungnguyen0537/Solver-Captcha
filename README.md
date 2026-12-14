@@ -46,8 +46,9 @@ Captcha-I2T/
     ├── data.rs          # Nạp dữ liệu song song, chia tập train/val, Augmentation chỉ áp dụng trên train
     ├── model.rs         # Đồ thị huấn luyện OcrTrainModel (các cấu hình nano | lite | base)
     ├── infer.rs         # Trình đóng gói nhị phân .ci2t, ScratchArena 0-alloc, bộ nhận dạng Recognizer
+    ├── api.rs           # Máy chủ HTTP/1.1 Keep-Alive REST API đa luồng (0 crate phụ thuộc ngoài, Web Playground)
     ├── train.rs         # Vòng lặp huấn luyện đa luồng Rayon, lịch Cosine Warmup LR, xuất .ci2t tốt nhất
-    └── main.rs          # Giao diện dòng lệnh CLI (generate | train | export | predict | eval | bench)
+    └── main.rs          # Giao diện dòng lệnh CLI (generate | train | export | predict | eval | bench | serve)
 ```
 
 ## 3. Hướng dẫn biên dịch
@@ -57,7 +58,7 @@ cargo test
 cargo build --release
 ```
 
-File thực thi độc lập nằm tại `.\target\release\captcha-i2t.exe` (~2.17 MB).
+File thực thi độc lập nằm tại `.\target\release\captcha-i2t.exe` (~2.31 MB, đã bao gồm trọn bộ CLI + HTTP API Server + Web Playground).
 
 ## 4. Hướng dẫn sử dụng CLI
 
@@ -108,6 +109,56 @@ Hỗ trợ cả thư mục phẳng chứa ảnh `<nhãn>.png` (tự động tác
 .\target\release\captcha-i2t.exe bench --model models\captcha_v2_int8.ci2t --iters 1000
 ```
 
+### 4.5. Khởi chạy HTTP/1.1 REST API Server & Web Playground (`serve`)
+Máy chủ API viết thuần trên `std::net` (không kéo thêm runtime cồng kềnh), hỗ trợ kết nối bền vững `Keep-Alive`, `CORS`, `Transfer-Encoding: chunked`, `Expect: 100-continue` và hồ luồng cố định tái sử dụng `ScratchArena` (0 cấp phát lại vùng nhớ suy luận trên mỗi request):
+
+```powershell
+# Chạy mở công khai trên cổng 8080 với 8 worker threads
+.\target\release\captcha-i2t.exe serve `
+  --model models\captcha_v2_int8.ci2t `
+  --host 0.0.0.0 `
+  --port 8080 `
+  --workers 8 `
+  --beam 5
+
+# Bật xác thực bằng khóa bảo mật (Bearer Token hoặc header X-API-Key)
+.\target\release\captcha-i2t.exe serve --model models\captcha_v2_int8.ci2t --port 8080 --api-key "mat_khau_bi_mat"
+```
+
+#### Danh sách các Endpoint API
+
+| Phương thức & Đường dẫn | Mô tả chức năng |
+|---|---|
+| `GET /` (hoặc `GET /ui`) | Giao diện Web Playground trực quan để tải ảnh kiểm thử ngay trên trình duyệt |
+| `GET /health` | Kiểm tra trạng thái sống, thời gian chạy, tổng số ảnh đã xử lý và độ trễ trung bình (`avg_infer_us`) |
+| `GET /v1/info` | Thông số chi tiết mô hình đang nạp (`quant_mode`, kích thước ảnh, bộ ký tự `charset`, dung lượng `ScratchArena`) |
+| `GET /metrics` | Xuất số liệu giám sát chuẩn Prometheus (`requests_total`, `images_total`, `errors_total`, `infer_microseconds_total`) |
+| `POST /v1/ocr` (bí danh `/ocr`, `/predict`) | Nhận dạng 1 ảnh — hỗ trợ cả 4 chuẩn payload: **JSON Base64**, **Multipart file upload**, **Raw binary PNG/JPEG** và **URL-encoded form** |
+| `POST /v1/ocr/batch` (bí danh `/ocr/batch`) | Nhận dạng song song đa nhân một mảng nhiều ảnh Base64 trong 1 request duy nhất |
+
+#### Ví dụ gọi API thực tế
+
+```powershell
+# 1) Upload file trực tiếp qua multipart/form-data (curl)
+curl.exe -X POST "http://127.0.0.1:8080/v1/ocr" -F "file=@sample.png" -F "beam=5"
+
+# 2) Gửi trực tiếp byte ảnh nhị phân thô (tốc độ cao nhất, không tốn chi phí mã hóa Base64)
+curl.exe -X POST "http://127.0.0.1:8080/v1/ocr?beam=5&whitelist=2345678bcdefgmnpwxy" `
+  -H "Content-Type: image/png" `
+  --data-binary "@sample.png"
+
+# 3) Gửi JSON Base64 (PowerShell)
+$b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("sample.png"))
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8080/v1/ocr" `
+  -ContentType "application/json" `
+  -Body (@{ image = $b64; beam = 5 } | ConvertTo-Json)
+
+# 4) Nhận dạng hàng loạt (Batch JSON song song đa nhân)
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8080/v1/ocr/batch" `
+  -ContentType "application/json" `
+  -Body (@{ images = @($b64, $b64); beam = 0 } | ConvertTo-Json)
+```
+
 ## 5. Tích hợp trực tiếp làm thư viện Rust
 
 ```rust
@@ -139,8 +190,10 @@ fn nhan_dang() -> Result<(), String> {
 | Số tham số sau gộp đại số (`RepConv` fused) | `209,895` | `396,752` (huấn luyện: `453,040` kèm `GTC`) |
 | Kích thước file mô hình `.ci2t` | **`226.08 KB`** | **`415.16 KB`** (`425,119` bytes) |
 | Kích thước bộ nhớ tạm `ScratchArena` | **`1,272.37 KB`** (`0` alloc/call) | **`1,586.83 KB`** (`0` alloc/call) |
-| Kích thước file thực thi độc lập `.exe` | `2.17 MB` | `2.17 MB` |
+| Kích thước file thực thi độc lập `.exe` | `2.31 MB` | `2.31 MB` |
 | Độ trễ đơn luồng (`Single-Thread p50 / mean`) | **`1.004 ms`** / `1.063 ms` | **`1.390 ms`** / `1.463 ms` |
-| Thông lượng đa luồng (`8` luồng) | **`4,043 ảnh/giây`** | **`2,806 ảnh/giây`** |
+| Thông lượng đa luồng (`8` luồng, in-memory) | **`4,043 ảnh/giây`** | **`2,806 ảnh/giây`** |
+| HTTP/1.1 API (`POST /v1/ocr`, kèm giải nén PNG) | — | **`1.662 ms/req`** (1 client) / **`2,046 HTTP req/giây`** (8 clients đồng thời) |
+| Tổng RAM tiến trình `serve` (`WorkingSet64`, 8 workers) | — | **`23.67 MB` – `25.64 MB`** (ổn định sau >1,200 HTTP requests) |
 | Độ chính xác trên tập `captcha_images_v2` (`val`) | — | **`100.00%` (`104/104` chuỗi)**, `100.00%` ký tự (đạt mốc `100%` đầu tiên từ Epoch 13 ~ `68 giây` huấn luyện CPU) |
 
